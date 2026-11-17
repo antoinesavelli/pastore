@@ -306,6 +306,17 @@ def test_corsu_by_exe_under_the_corsu_tree(proc: FakeProc) -> None:
     assert got == Attribution(Level.CORSU, "under:300")
 
 
+def test_corsu_through_a_symlinked_under_directory(proc: FakeProc, tmp_path: Path) -> None:
+    # /proc gives exe and cwd with symlinks resolved, so a policy naming a symlink must match the directory it points at.
+    real = tmp_path / "repos" / "corsu-repos"
+    (real / "torra").mkdir(parents=True)
+    (tmp_path / "corsu").symlink_to(real)
+    rules = (SourceRule(Level.CORSU, "under", (str(tmp_path / "corsu"),)),)
+    peer = proc.client(40001, 9001)
+    proc.process(300, inodes=(9001,), cwd=str(real / "torra"))
+    assert _attributor(proc, rules)(peer, LOCAL) == Attribution(Level.CORSU, "under:300")
+
+
 def test_corsu_sibling_directory_is_not_corsu(proc: FakeProc) -> None:
     got = _loopback(proc, cwd="/srv/projects2/x", exe="/srv/projects2/bin/y")
     assert got == Attribution(UNKNOWN_LEVEL, "local:300")

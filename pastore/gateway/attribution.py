@@ -9,7 +9,7 @@ import os
 import re
 import threading
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 
 from pastore.spec import UNKNOWN_LEVEL, Level, SourceRule
@@ -171,7 +171,13 @@ class Attributor:
         uid: int | None = None,
         budget_s: float = BUDGET_S,
     ) -> None:
-        self._rules = tuple(rules)
+        # /proc gives exe and cwd with symlinks resolved, so an `under` directory is resolved once here to compare alike.
+        self._rules = tuple(
+            replace(r, values=tuple(os.path.realpath(d) for d in r.values))
+            if r.kind == "under"
+            else r
+            for r in rules
+        )
         self._peer_rules = tuple(
             (r.level, _nets(r.values), _nets(r.exclude)) for r in rules if r.kind == "peer"
         )
