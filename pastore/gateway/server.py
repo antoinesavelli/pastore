@@ -280,8 +280,8 @@ class _Gateway:
         )
 
     def _host_for(self, who: Attribution) -> str:
-        """R24: levels 1-5 go to the workstation; hearth goes to its run's host, else the workstation."""
-        if who.level is not Level.HEARTH or who.run_id is None:
+        """R24: levels 1-5 go to the workstation; batch goes to its run's host, else the workstation."""
+        if who.level is not Level.BATCH or who.run_id is None:
             return WORKSTATION
         try:
             state = open_state(self._state_paths, readonly=True)

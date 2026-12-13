@@ -6,7 +6,7 @@ you need isn't here, say so instead of guessing.
 pastore (v5) is the manager, scheduler and watchdog for two Ollama hosts: the workstation (where the gateway and the
 dispatcher run) and the executor (a second Ollama host, reached through a local forward). `pastore-gateway.service` is
 the Ollama front door on `:11434`: it orders every request by source (Reins > webui > Claude coding > corsu tests and
-activity > routine scheduled > hearth). **Hearth**, run by the dispatcher (`pastore.service`), is the background lane:
+activity > routine scheduled > batch). **Batch**, run by the dispatcher (`pastore.service`), is the background lane:
 resumable, model-heavy jobs that the owner listed as task+model pairs in `policy.yaml` `jobs:` with evidence and a
 contract pass run 24 hours a day, each placed on a host where the model fits, one job per loaded model within the
 host's caps; otherwise it idles with a logged reason. `policy.yaml` holds the owner's real hosts, consumers and pairs, so

@@ -25,7 +25,7 @@ EXAMPLE_POLICY = Path(__file__).resolve().parent.parent / "policy.example.yaml"
 RULES = load_policy(EXAMPLE_POLICY).sources
 LOCAL: Address = ("127.0.0.1", 11434)
 SESSION = "0::/user.slice/user-1000.slice/session-3.scope"
-HEARTH = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/pastore-r123.scope"
+BATCH = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/pastore-r123.scope"
 SERVICE = "0::/system.slice/foo.service"
 # The kernel's real /proc/net/fib_trie and /proc/net/if_inet6 layout, with the public and VPN addresses replaced by
 # documentation values (2001:db8::/32, 192.0.2.0/24) and made-up 100.64.x.y and fd00:: values.
@@ -252,9 +252,9 @@ def test_address_encoding_matches_the_kernel_text() -> None:
 # --- every level by its rule ---------------------------------------------------------------------
 
 
-def test_hearth_by_pastore_scope_carries_the_run_id(proc: FakeProc) -> None:
-    got = _loopback(proc, cgroup=HEARTH)
-    assert got == Attribution(Level.HEARTH, "cgroup:pastore-r123.scope", "r123")
+def test_batch_by_pastore_scope_carries_the_run_id(proc: FakeProc) -> None:
+    got = _loopback(proc, cgroup=BATCH)
+    assert got == Attribution(Level.BATCH, "cgroup:pastore-r123.scope", "r123")
 
 
 def test_webui_by_docker_bridge_peer_needs_no_proc(tmp_path: Path) -> None:
@@ -339,10 +339,10 @@ def test_session_scope_is_excluded_from_routine_and_nothing_else_matching_is_unk
     assert got == Attribution(UNKNOWN_LEVEL, "local:300")
 
 
-def test_first_match_wins_hearth_over_a_claude_ancestor(proc: FakeProc) -> None:
+def test_first_match_wins_batch_over_a_claude_ancestor(proc: FakeProc) -> None:
     proc.process(200, comm="claude", ppid=1)
     got = _loopback(proc, ppid=200, cgroup="0::/app.slice/pastore-x.scope")
-    assert got == Attribution(Level.HEARTH, "cgroup:pastore-x.scope", "x")
+    assert got == Attribution(Level.BATCH, "cgroup:pastore-x.scope", "x")
 
 
 def test_first_match_wins_coding_over_a_service_unit(proc: FakeProc) -> None:
@@ -351,15 +351,15 @@ def test_first_match_wins_coding_over_a_service_unit(proc: FakeProc) -> None:
     assert got == Attribution(Level.CODING, "ancestor:opencode:300")
 
 
-def test_hearth_scope_without_a_run_id_has_none(proc: FakeProc) -> None:
+def test_batch_scope_without_a_run_id_has_none(proc: FakeProc) -> None:
     got = _loopback(proc, cgroup="0::/app.slice/pastore-.scope")
-    assert got == Attribution(Level.HEARTH, "cgroup:pastore-.scope", None)
+    assert got == Attribution(Level.BATCH, "cgroup:pastore-.scope", None)
 
 
-def test_run_id_is_only_for_a_hearth_level_match(proc: FakeProc) -> None:
+def test_run_id_is_only_for_a_batch_level_match(proc: FakeProc) -> None:
     rules = (SourceRule(Level.CODING, "cgroup", ("pastore-*.scope",)),)
     peer = proc.client(40001, 9001)
-    proc.process(300, inodes=(9001,), cgroup=HEARTH)
+    proc.process(300, inodes=(9001,), cgroup=BATCH)
     assert _attributor(proc, rules)(peer, LOCAL) == Attribution(
         Level.CODING, "cgroup:pastore-r123.scope", None
     )
@@ -438,7 +438,7 @@ def test_a_peer_equal_to_the_local_address_goes_through_proc(proc: FakeProc) -> 
 
 def test_a_lan_peer_that_is_not_the_local_address_never_reads_proc(proc: FakeProc) -> None:
     peer = proc.client(40001, 9001, ip="192.0.2.5")
-    proc.process(300, inodes=(9001,), cgroup=HEARTH)
+    proc.process(300, inodes=(9001,), cgroup=BATCH)
     assert _attributor(proc)(peer, ("192.0.2.9", 11434)) == Attribution(
         Level.REINS, "peer:192.0.2.5"
     )
@@ -643,7 +643,7 @@ def test_ipv4_mapped_row_in_tcp6(proc: FakeProc) -> None:
 
 def test_another_users_socket_is_unknown_with_its_uid(proc: FakeProc) -> None:
     peer = proc.client(40001, 9001, uid=UID + 7)
-    proc.process(300, inodes=(9001,), cgroup=HEARTH)
+    proc.process(300, inodes=(9001,), cgroup=BATCH)
     assert _attributor(proc)(peer, LOCAL) == Attribution(UNKNOWN_LEVEL, f"uid:{UID + 7}")
 
 

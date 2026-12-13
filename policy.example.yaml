@@ -10,7 +10,7 @@ hosts:
   workstation: {url: "http://127.0.0.1:11435", vram_gib: 20.0, max_models: 1, parallel: 1, context: 32768}
   second: {url: "http://127.0.0.1:11436", vram_gib: 10.0, max_models: 1, parallel: 1, context: 8192}
 sources:
-  - {level: hearth, cgroup: ["pastore-*.scope"]}
+  - {level: batch, cgroup: ["pastore-*.scope"]}
   - {level: webui, peer: ["172.17.0.0/16"]}
   - {level: reins, peer: ["0.0.0.0/0", "::/0"], exclude: ["192.0.2.101/32"]}
   - {level: coding, ancestor: ["claude", "opencode"]}

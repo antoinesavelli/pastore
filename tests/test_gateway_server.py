@@ -39,7 +39,7 @@ from pastore.spec import WORKSTATION, Host, Level
 from pastore.state import RunRow, StatePaths, default_paths, open_state
 from tests.gateway_fakes import FakeUpstream, ScriptedAttribution, refused_url, serve
 
-LEVEL_NAMES = ("reins", "webui", "coding", "corsu", "routine", "hearth")
+LEVEL_NAMES = ("reins", "webui", "coding", "corsu", "routine", "batch")
 CHAT = {"model": "m", "prompt": "hi"}
 MIB = 1024 * 1024
 STARTED_AT = "2026-10-31T12:00:00+00:00"
@@ -506,7 +506,7 @@ def test_connection_and_transfer_encoding_headers_are_not_forwarded(tmp_path: Pa
 
 def test_a_percent_encoded_gated_path_sent_raw_is_still_gated(tmp_path: Path) -> None:
     async def scenario() -> None:
-        async with rig(tmp_path, [who(Level.HEARTH), who(Level.HEARTH)]) as r:
+        async with rig(tmp_path, [who(Level.BATCH), who(Level.BATCH)]) as r:
             fake = r.fakes[WORKSTATION]
             fake.hold = True
             held = r.chat("A")
@@ -517,7 +517,7 @@ def test_a_percent_encoded_gated_path_sent_raw_is_still_gated(tmp_path: Path) ->
                 *r.url.removeprefix("http://").split(":")
             )
             writer.write(f"{head}Connection: close\r\n\r\n{body}".encode())
-            await r.wait_queued("hearth", 1)
+            await r.wait_queued("batch", 1)
             assert len(fake.requests) == 1
             fake.release.set()
             await held
@@ -597,18 +597,18 @@ def test_an_ungated_upload_is_streamed_to_the_upstream_while_the_client_is_still
 # --- checks 2 and 3: priority; check 4: starvation -------------------------------------------------------------
 
 
-def test_checks_2_and_3_a_higher_level_gets_the_next_slot_ahead_of_a_waiting_hearth(
+def test_checks_2_and_3_a_higher_level_gets_the_next_slot_ahead_of_a_waiting_batch(
     tmp_path: Path,
 ) -> None:
     async def scenario() -> None:
-        script = [who(Level.HEARTH), who(Level.HEARTH), who(Level.REINS)]
+        script = [who(Level.BATCH), who(Level.BATCH), who(Level.REINS)]
         async with rig(tmp_path, script) as r:
             fake = r.fakes[WORKSTATION]
             fake.hold = True
             tasks = [r.chat("A")]
             await fake.wait_for_requests(1)
             tasks.append(r.chat("B"))
-            await r.wait_queued("hearth", 1)
+            await r.wait_queued("batch", 1)
             tasks.append(r.chat("R"))
             await r.wait_queued("reins", 1)
             fake.release.set()
@@ -620,7 +620,7 @@ def test_checks_2_and_3_a_higher_level_gets_the_next_slot_ahead_of_a_waiting_hea
 
 def test_check4_a_request_queued_past_the_limit_logs_one_starved_line(tmp_path: Path) -> None:
     async def scenario() -> None:
-        script = [who(Level.HEARTH, "run-7"), who(Level.CORSU, "torra")]
+        script = [who(Level.BATCH, "run-7"), who(Level.CORSU, "torra")]
         async with rig(tmp_path, script, starve_after_s=0.05) as r:
             fake = r.fakes[WORKSTATION]
             fake.hold = True
@@ -793,22 +793,22 @@ def test_a_connect_timeout_stays_502_and_only_a_read_timeout_is_504(
 def test_check7_a_client_that_hangs_up_while_queued_frees_its_place(tmp_path: Path) -> None:
     async def scenario() -> None:
         clock = Clock()
-        script = [who(Level.HEARTH), who(Level.HEARTH), who(Level.HEARTH)]
+        script = [who(Level.BATCH), who(Level.BATCH), who(Level.BATCH)]
         async with rig(tmp_path, script, clock=clock) as r:
             fake = r.fakes[WORKSTATION]
             fake.hold = True
             first = r.chat("A", "m-A")
             await fake.wait_for_requests(1)
             gone = r.chat("B", "m-B")
-            await r.wait_queued("hearth", 1)
+            await r.wait_queued("batch", 1)
             third = r.chat("C", "m-C")
-            await r.wait_queued("hearth", 2)
+            await r.wait_queued("batch", 2)
             clock.now = 1.0
             gone.cancel()
-            await r.wait_queued("hearth", 1)
+            await r.wait_queued("batch", 1)
             await r.wait_journal(1)
             assert r.entry("m-B") == {
-                "level": "hearth",
+                "level": "batch",
                 "source": "src",
                 "model": "m-B",
                 "host": WORKSTATION,
@@ -928,11 +928,11 @@ def _write_run(paths: StatePaths, host: str) -> None:
     state.close()
 
 
-def test_a_hearth_run_goes_to_the_host_its_run_was_assigned(tmp_path: Path) -> None:
+def test_a_batch_run_goes_to_the_host_its_run_was_assigned(tmp_path: Path) -> None:
     async def scenario() -> None:
         paths = default_paths(tmp_path)
         _write_run(paths, "executor")
-        script = [who(Level.HEARTH, "pastore-r1", "r1")]
+        script = [who(Level.BATCH, "pastore-r1", "r1")]
         async with rig(tmp_path, script, extra_hosts=("executor",)) as r:
             reply = await r.send("POST", "/api/chat", CHAT)
             assert reply.headers["X-Upstream-Tag"] == "executor"
@@ -975,12 +975,12 @@ def _host_not_in_policy(paths: StatePaths) -> str:
 @pytest.mark.parametrize(
     "prepare", [_no_database, _other_schema, _not_a_database, _unknown_run, _host_not_in_policy]
 )
-def test_a_hearth_request_whose_run_cannot_be_resolved_goes_to_the_workstation(
+def test_a_batch_request_whose_run_cannot_be_resolved_goes_to_the_workstation(
     tmp_path: Path, prepare: Callable[[StatePaths], str]
 ) -> None:
     async def scenario() -> None:
         run_id = prepare(default_paths(tmp_path))
-        script = [who(Level.HEARTH, "pastore-r1", run_id)]
+        script = [who(Level.BATCH, "pastore-r1", run_id)]
         async with rig(tmp_path, script, extra_hosts=("executor",)) as r:
             reply = await r.send("POST", "/api/chat", CHAT)
             assert reply.headers["X-Upstream-Tag"] == WORKSTATION
@@ -989,10 +989,10 @@ def test_a_hearth_request_whose_run_cannot_be_resolved_goes_to_the_workstation(
     run(scenario())
 
 
-def test_a_hearth_request_without_a_run_id_goes_to_the_workstation(tmp_path: Path) -> None:
+def test_a_batch_request_without_a_run_id_goes_to_the_workstation(tmp_path: Path) -> None:
     async def scenario() -> None:
         _write_run(default_paths(tmp_path), "executor")
-        async with rig(tmp_path, [who(Level.HEARTH)], extra_hosts=("executor",)) as r:
+        async with rig(tmp_path, [who(Level.BATCH)], extra_hosts=("executor",)) as r:
             reply = await r.send("POST", "/api/chat", CHAT)
             assert reply.headers["X-Upstream-Tag"] == WORKSTATION
 
@@ -1020,7 +1020,7 @@ def test_levels_one_to_five_go_to_the_workstation_even_with_a_run_id_and_another
 
 def test_each_host_has_its_own_slots(tmp_path: Path) -> None:
     async def scenario() -> None:
-        script = [who(Level.HEARTH, "pastore-r1", "r1"), who(Level.REINS)]
+        script = [who(Level.BATCH, "pastore-r1", "r1"), who(Level.REINS)]
         _write_run(default_paths(tmp_path), "executor")
         async with rig(tmp_path, script, extra_hosts=("executor",)) as r:
             executor = r.fakes["executor"]
@@ -1050,7 +1050,7 @@ def test_the_state_lookup_runs_off_the_event_loop(
 
     async def scenario() -> None:
         _write_run(default_paths(tmp_path), "executor")
-        script = [who(Level.HEARTH, "pastore-r1", "r1")]
+        script = [who(Level.BATCH, "pastore-r1", "r1")]
         async with rig(tmp_path, script, extra_hosts=("executor",)) as r:
             await r.send("POST", "/api/chat", CHAT)
             assert seen and threading.get_ident() not in seen
@@ -1060,7 +1060,7 @@ def test_the_state_lookup_runs_off_the_event_loop(
 
 def test_a_missing_state_db_is_not_created_by_the_lookup(tmp_path: Path) -> None:
     async def scenario() -> None:
-        script = [who(Level.HEARTH, "pastore-r1", "r1")]
+        script = [who(Level.BATCH, "pastore-r1", "r1")]
         async with rig(tmp_path, script, extra_hosts=("executor",)) as r:
             assert (await r.send("POST", "/api/chat", CHAT)).status == 200
 
@@ -1069,11 +1069,11 @@ def test_a_missing_state_db_is_not_created_by_the_lookup(tmp_path: Path) -> None
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
-def test_an_unreadable_state_dir_routes_hearth_to_the_workstation(tmp_path: Path) -> None:
+def test_an_unreadable_state_dir_routes_batch_to_the_workstation(tmp_path: Path) -> None:
     async def scenario() -> None:
         paths = default_paths(tmp_path)
         _write_run(paths, "executor")
-        script = [who(Level.HEARTH, "pastore-r1", "r1")]
+        script = [who(Level.BATCH, "pastore-r1", "r1")]
         paths.state_dir.chmod(0)
         try:
             async with rig(tmp_path, script, extra_hosts=("executor",)) as r:
@@ -1117,14 +1117,14 @@ def test_gated_routes_wait_for_a_slot_and_everything_else_passes_while_it_is_hel
     tmp_path: Path,
 ) -> None:
     async def scenario() -> None:
-        script = [who(Level.HEARTH) for _ in range(len(GATED) + 1)]
+        script = [who(Level.BATCH) for _ in range(len(GATED) + 1)]
         async with rig(tmp_path, script, extra_hosts=("executor",)) as r:
             fake = r.fakes[WORKSTATION]
             fake.hold = True
             held = r.chat("A")
             await fake.wait_for_requests(1)
             queued = [r.spawn("POST", path, CHAT) for path in GATED]
-            await r.wait_queued("hearth", len(GATED))
+            await r.wait_queued("batch", len(GATED))
             assert len(fake.requests) == 1
             for method, path, body in UNGATED:
                 reply = await r.send(method, path, body)
@@ -1206,14 +1206,14 @@ def test_status_lists_every_host_with_slots_of_parallel_times_models(tmp_path: P
 def test_status_counts_in_flight_and_queued_requests(tmp_path: Path) -> None:
     async def scenario() -> None:
         clock = Clock()
-        script = [who(Level.HEARTH), who(Level.HEARTH), who(Level.REINS)]
+        script = [who(Level.BATCH), who(Level.BATCH), who(Level.REINS)]
         async with rig(tmp_path, script, clock=clock) as r:
             fake = r.fakes[WORKSTATION]
             fake.hold = True
             r.chat("A")
             await fake.wait_for_requests(1)
             r.chat("B")
-            await r.wait_queued("hearth", 1)
+            await r.wait_queued("batch", 1)
             clock.now = 4.0
             r.chat("R")
             await r.wait_queued("reins", 1)
@@ -1222,7 +1222,7 @@ def test_status_counts_in_flight_and_queued_requests(tmp_path: Path) -> None:
             assert state == {
                 "slots": 1,
                 "in_flight": 1,
-                "queued": {**dict.fromkeys(LEVEL_NAMES, 0), "reins": 1, "hearth": 1},
+                "queued": {**dict.fromkeys(LEVEL_NAMES, 0), "reins": 1, "batch": 1},
                 "oldest_wait_s": 5.0,
             }
 

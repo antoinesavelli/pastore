@@ -47,7 +47,7 @@ GOOD_DATA: dict[str, Any] = {
         },
     },
     "sources": [
-        {"level": "hearth", "cgroup": ["pastore-*.scope"]},
+        {"level": "batch", "cgroup": ["pastore-*.scope"]},
         {"level": "webui", "peer": ["172.17.0.0/16"]},
         {"level": "reins", "peer": ["0.0.0.0/0", "::/0"], "exclude": ["192.0.2.101/32"]},
         {"level": "coding", "ancestor": ["claude", "opencode"]},
@@ -130,7 +130,7 @@ def test_load_valid_policy(tmp_path: Path) -> None:
         "executor": Host("executor", "http://192.0.2.101:11434", 10, 3, 3, 8192),
     }
     assert [r.level for r in policy.sources] == [
-        Level.HEARTH,
+        Level.BATCH,
         Level.WEBUI,
         Level.REINS,
         Level.CODING,
@@ -178,7 +178,7 @@ def test_example_policy_loads_and_round_trips() -> None:
         "second": Host("second", "http://127.0.0.1:11436", 10.0, 1, 1, 8192),
     }
     assert policy.sources == (
-        SourceRule(Level.HEARTH, "cgroup", ("pastore-*.scope",)),
+        SourceRule(Level.BATCH, "cgroup", ("pastore-*.scope",)),
         SourceRule(Level.WEBUI, "peer", ("172.17.0.0/16",)),
         SourceRule(Level.REINS, "peer", ("0.0.0.0/0", "::/0"), ("192.0.2.101/32",)),
         SourceRule(Level.CODING, "ancestor", ("claude", "opencode")),
@@ -203,7 +203,7 @@ def rich_policy() -> Policy:
         "off": Host("off", "http://[::1]:11437", 16.0, 1, 4, 16384),
     }
     sources = (
-        SourceRule(Level.HEARTH, "cgroup", ("pastore-*.scope",)),
+        SourceRule(Level.BATCH, "cgroup", ("pastore-*.scope",)),
         SourceRule(
             Level.ROUTINE, "cgroup", ("*.service", "a b", 'q"\\b\U0001f600*'), ("session-*.scope",)
         ),
@@ -415,7 +415,7 @@ BAD_EDITS: list[tuple[tuple[str | int, ...], object, str]] = [
     (("hosts", "executor", "context"), "8192", "host 'executor': context must be a positive int"),
     (("hosts", "executor", "context"), 8192.0, "host 'executor': context must be a positive int"),
     (("sources",), [], "sources must be a non-empty list"),
-    (("sources",), "hearth", "sources must be a non-empty list"),
+    (("sources",), "batch", "sources must be a non-empty list"),
     (("sources", 3), "claude", "sources[3] must be a mapping"),
     (("sources", 3, "colour"), 1, "sources[3]: unknown key 'colour'"),
     (("sources", 1, "level"), "Reins", "sources[1]: level must be one of"),
@@ -458,22 +458,22 @@ BAD_EDITS: list[tuple[tuple[str | int, ...], object, str]] = [
         "sources[4].under: '//srv/projects' must be an absolute",
     ),
     (("sources", 4, "under"), ["//"], "sources[4].under: '//' must be an absolute"),
-    (("sources", 0, "level"), "webui", "sources[0] must be level hearth with kind cgroup"),
+    (("sources", 0, "level"), "webui", "sources[0] must be level batch with kind cgroup"),
     (
         ("sources",),
-        [*GOOD_DATA["sources"], {"level": "hearth", "cgroup": ["x-*.scope"]}],
-        "sources[6]: level hearth is only allowed at sources[0]",
+        [*GOOD_DATA["sources"], {"level": "batch", "cgroup": ["x-*.scope"]}],
+        "sources[6]: level batch is only allowed at sources[0]",
     ),
     (
         ("sources", 3),
-        {"level": "hearth", "ancestor": ["claude"]},
-        "sources[3]: level hearth is only allowed at sources[0]",
+        {"level": "batch", "ancestor": ["claude"]},
+        "sources[3]: level batch is only allowed at sources[0]",
     ),
-    (("sources", 2, "level"), "hearth", "sources[2]: level hearth is only allowed at sources[0]"),
+    (("sources", 2, "level"), "batch", "sources[2]: level batch is only allowed at sources[0]"),
     (
         ("sources", 0),
-        {"level": "hearth", "peer": ["192.0.2.0/24"]},
-        "sources[0] must be level hearth with kind cgroup",
+        {"level": "batch", "peer": ["192.0.2.0/24"]},
+        "sources[0] must be level batch with kind cgroup",
     ),
     (("consumers", "Torra"), "/srv/torra/gpu-tasks.yaml", "consumer name"),
     (("consumers", "torra"), "torra/gpu-tasks.yaml", "absolute"),

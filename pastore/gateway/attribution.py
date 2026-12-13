@@ -29,7 +29,7 @@ _SPACE = re.compile(r"\s")
 
 @dataclass(frozen=True)
 class Attribution:
-    """Who sent a request: its level, a short space-free label for the journal, and the hearth run id, if any."""
+    """Who sent a request: its level, a short space-free label for the journal, and the batch run id, if any."""
 
     level: Level
     source: str
@@ -150,8 +150,8 @@ def _match(rule: SourceRule, facts: _Facts) -> str | None:
 
 
 def _run_id(level: Level, leaf: str | None) -> str | None:
-    """The run id of a hearth client whose cgroup leaf is `pastore-<run_id>.scope`."""
-    if level is Level.HEARTH and leaf and leaf.startswith("pastore-") and leaf.endswith(".scope"):
+    """The run id of a batch client whose cgroup leaf is `pastore-<run_id>.scope`."""
+    if level is Level.BATCH and leaf and leaf.startswith("pastore-") and leaf.endswith(".scope"):
         return leaf.removeprefix("pastore-").removesuffix(".scope") or None
     return None
 

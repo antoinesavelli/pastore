@@ -242,7 +242,7 @@ class Rig:
         self.policy.write_text(
             "version: 2\n"
             f"hosts:\n{hosts}"
-            'sources:\n  - {level: hearth, cgroup: ["pastore-*.scope"]}\n'
+            'sources:\n  - {level: batch, cgroup: ["pastore-*.scope"]}\n'
             f"consumers:\n  c: {self.root / 'gpu-tasks.yaml'}\njobs:\n{listed or '  []'}\n{self.watch}"
         )
 

@@ -34,15 +34,15 @@ OTHER = "gemma3:4b"
 EVIDENCE = b"qwen3:8b passes bench on the owner's holdout\n"
 SHA = hashlib.sha256(EVIDENCE).hexdigest()
 GATEWAY_URL = "http://127.0.0.1:11434/pastore/status"
-LEVELS = ("reins", "webui", "coding", "corsu", "routine", "hearth")
+LEVELS = ("reins", "webui", "coding", "corsu", "routine", "batch")
 REFUSED = "gateway: not answering ([Errno 111] Connection refused)"
 WORKSTATION_LINE = (
     "gateway workstation: slots=1 in_flight=1 "
-    "queued reins=0 webui=0 coding=1 corsu=0 routine=0 hearth=2 oldest_wait_s=12.4"
+    "queued reins=0 webui=0 coding=1 corsu=0 routine=0 batch=2 oldest_wait_s=12.4"
 )
 EXECUTOR_LINE = (
     "gateway executor: slots=9 in_flight=0 "
-    "queued reins=0 webui=0 coding=0 corsu=0 routine=0 hearth=0 oldest_wait_s=none"
+    "queued reins=0 webui=0 coding=0 corsu=0 routine=0 batch=0 oldest_wait_s=none"
 )
 TASK = """  - id: bench
     kind: eval
@@ -95,7 +95,7 @@ def two_hosts() -> dict[str, object]:
     return hosts_answer(
         workstation=host_entry(
             in_flight=1,
-            queued={**dict.fromkeys(LEVELS, 0), "coding": 1, "hearth": 2},
+            queued={**dict.fromkeys(LEVELS, 0), "coding": 1, "batch": 2},
             oldest_wait_s=12.4,
         ),
         executor=host_entry(slots=9),
@@ -136,7 +136,7 @@ class Env:
             "hosts:\n"
             '  workstation: {url: "http://127.0.0.1:11435", vram_gib: 24, max_models: 3, parallel: 3, context: 32768}\n'
             "sources:\n"
-            '  - {level: hearth, cgroup: ["pastore-*.scope"]}\n'
+            '  - {level: batch, cgroup: ["pastore-*.scope"]}\n'
             f"consumers:\n  torra: {self.manifest}\n"
             f"jobs:{pairs or ' []'}\n"
         )

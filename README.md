@@ -2,7 +2,7 @@
 
 pastore manages two Ollama hosts from one machine, the workstation. Its gateway (`pastore-gateway.service`, port 11434)
 sits in front of the workstation's Ollama and serves every request in order of who sent it: Reins > webui > Claude
-coding > corsu tests and activity > routine scheduled > hearth. **Hearth** is the background job lane. Resumable,
+coding > corsu tests and activity > routine scheduled > batch. **Batch** is the background job lane. Resumable,
 model-heavy jobs that other repos declare in a `gpu-tasks.yaml` run 24 hours a day as task+model pairs, but only the
 pairs the owner has listed in `policy.yaml` `jobs:` with evidence, each after a contract test against a fake Ollama (503,
 refused connection, hang). Each run is placed on a host where the model fits, one job per loaded model within that

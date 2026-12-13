@@ -34,7 +34,7 @@ class Level(IntEnum):
     CODING = 3
     CORSU = 4
     ROUTINE = 5
-    HEARTH = 6
+    BATCH = 6
 
 
 UNKNOWN_LEVEL = Level.ROUTINE

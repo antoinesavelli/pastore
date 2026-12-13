@@ -91,19 +91,19 @@ async def test_a_free_slot_with_nobody_waiting_grants_at_once() -> None:
 async def test_a_higher_level_is_served_before_a_lower_one() -> None:
     queue, _, _ = make_queue(1)
     held = await queue.acquire(Level.ROUTINE, "running")
-    levels = [Level.HEARTH, Level.ROUTINE, Level.REINS, Level.CODING]
+    levels = [Level.BATCH, Level.ROUTINE, Level.REINS, Level.CODING]
     waiters = []
     for level in levels:
         waiters.append(enqueue(queue, level, level.name))
         await settle()
     order = await granted_in_order(queue, held, waiters)
-    assert [levels[i] for i in order] == [Level.REINS, Level.CODING, Level.ROUTINE, Level.HEARTH]
+    assert [levels[i] for i in order] == [Level.REINS, Level.CODING, Level.ROUTINE, Level.BATCH]
 
 
 @run
 async def test_requests_of_one_level_are_served_in_arrival_order() -> None:
     queue, _, _ = make_queue(1)
-    held = await queue.acquire(Level.HEARTH, "running")
+    held = await queue.acquire(Level.BATCH, "running")
     waiters = []
     for n in range(5):
         waiters.append(enqueue(queue, Level.CORSU, f"corsu{n}"))
@@ -129,12 +129,12 @@ async def test_several_slots_run_that_many_requests_at_once() -> None:
 
 
 @run
-async def test_check2_coding_gets_the_next_slot_ahead_of_five_waiting_hearth() -> None:
+async def test_check2_coding_gets_the_next_slot_ahead_of_five_waiting_batch() -> None:
     queue, _, _ = make_queue(1)
-    running = await queue.acquire(Level.HEARTH, "hearth:r0")
-    hearth = []
+    running = await queue.acquire(Level.BATCH, "batch:r0")
+    batch = []
     for n in range(5):
-        hearth.append(enqueue(queue, Level.HEARTH, f"hearth:r{n + 1}"))
+        batch.append(enqueue(queue, Level.BATCH, f"batch:r{n + 1}"))
         await settle()
     coding = enqueue(queue, Level.CODING, "claude")
     await settle()
@@ -143,14 +143,14 @@ async def test_check2_coding_gets_the_next_slot_ahead_of_five_waiting_hearth() -
     queue.release(running)
     await settle()
     assert coding.done()
-    assert not any(t.done() for t in hearth)
-    assert queue.snapshot().queued["hearth"] == 5
+    assert not any(t.done() for t in batch)
+    assert queue.snapshot().queued["batch"] == 5
 
 
 @run
 async def test_nothing_preempts_a_running_request() -> None:
     queue, _, _ = make_queue(1)
-    running = await queue.acquire(Level.HEARTH, "hearth:r0")
+    running = await queue.acquire(Level.BATCH, "batch:r0")
     reins = enqueue(queue, Level.REINS, "reins")
     await settle()
     snap = queue.snapshot()
@@ -235,7 +235,7 @@ async def test_releasing_a_grant_the_queue_never_gave_raises() -> None:
 
 
 @pytest.mark.parametrize(
-    "forged", [{"level": Level.HEARTH}, {"waited_s": 123.0}, {"host": "executor"}]
+    "forged", [{"level": Level.BATCH}, {"waited_s": 123.0}, {"host": "executor"}]
 )
 def test_releasing_a_forged_copy_of_a_held_grant_raises(forged: dict[str, Any]) -> None:
     async def scenario() -> None:
@@ -369,9 +369,9 @@ async def test_check4_the_real_clock_wakes_a_starved_waiter_without_help() -> No
 
     queue = HostQueue("executor", 1, time.monotonic, on_starved, starve_after_s=0.05)
     held = await queue.acquire(Level.ROUTINE, "running")
-    waiter = enqueue(queue, Level.HEARTH, "hearth:r7")
+    waiter = enqueue(queue, Level.BATCH, "batch:r7")
     await asyncio.sleep(0.25)
-    assert [c[:3] for c in calls] == [("executor", Level.HEARTH, "hearth:r7")]
+    assert [c[:3] for c in calls] == [("executor", Level.BATCH, "batch:r7")]
     assert calls[0][3] >= 0.05
     queue.release(held)
     await settle()
@@ -420,12 +420,12 @@ async def test_snapshot_lists_every_level_and_the_longest_wait() -> None:
         "coding": 0,
         "corsu": 0,
         "routine": 0,
-        "hearth": 0,
+        "batch": 0,
     }
     assert (empty.slots, empty.in_flight) == (2, 0)
     for n in range(2):
         await queue.acquire(Level.ROUTINE, f"running{n}")
-    enqueue(queue, Level.HEARTH, "hearth:r1")
+    enqueue(queue, Level.BATCH, "batch:r1")
     await settle()
     clock.now = 4.0
     enqueue(queue, Level.WEBUI, "webui")
@@ -439,6 +439,6 @@ async def test_snapshot_lists_every_level_and_the_longest_wait() -> None:
         "coding": 0,
         "corsu": 0,
         "routine": 0,
-        "hearth": 1,
+        "batch": 1,
     }
     assert (snap.slots, snap.in_flight, snap.oldest_wait_s) == (2, 2, 6.0)

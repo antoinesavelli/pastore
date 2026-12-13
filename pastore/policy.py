@@ -212,16 +212,16 @@ def _parse_rule(index: int, raw: object, problems: list[str]) -> SourceRule | No
     return SourceRule(level, kinds[0], values, exclude)
 
 
-def _hearth_problems(raw: list[object], first: SourceRule | None) -> list[str]:
+def _batch_problems(raw: list[object], first: SourceRule | None) -> list[str]:
     problems: list[str] = []
-    if first is not None and (first.level, first.kind) != (Level.HEARTH, "cgroup"):
+    if first is not None and (first.level, first.kind) != (Level.BATCH, "cgroup"):
         problems.append(
-            "sources[0] must be level hearth with kind cgroup (hearth is matched first and exactly)"
+            "sources[0] must be level batch with kind cgroup (batch is matched first and exactly)"
         )
     return problems + [
-        f"sources[{i}]: level hearth is only allowed at sources[0]"
+        f"sources[{i}]: level batch is only allowed at sources[0]"
         for i, item in enumerate(raw[1:], 1)
-        if isinstance(item, dict) and item.get("level") == "hearth"
+        if isinstance(item, dict) and item.get("level") == "batch"
     ]
 
 
@@ -230,7 +230,7 @@ def _parse_sources(raw: object, problems: list[str]) -> tuple[SourceRule, ...]:
         problems.append("sources must be a non-empty list")
         return ()
     parsed = [_parse_rule(i, item, problems) for i, item in enumerate(raw)]
-    problems += _hearth_problems(raw, parsed[0])
+    problems += _batch_problems(raw, parsed[0])
     return tuple(rule for rule in parsed if rule is not None)
 
 
