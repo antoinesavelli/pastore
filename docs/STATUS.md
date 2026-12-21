@@ -36,4 +36,3 @@ each unit checked by a separate fresh reviewer against the tests and checks; the
 - Also open: check 3's top level (Reins) has not been exercised live; the workstation stays at 1 model and 1 slot
   through the soak (D-047, D-050 (2)); `pastore add` drops comments from `policy.yaml` (`render_policy` writes
   canonical text).
-- Publication: the About text, README lead and topics are drafts the owner approves before the first push (D-053).
