@@ -14,7 +14,7 @@ it is private and gitignored; `policy.example.yaml` is the placeholder the repo 
 Python 3.12 with uv, runtime dependencies PyYAML and aiohttp (both pinned), stdlib otherwise; ruff, mypy, pytest.
 Entry: `pastore/cli.py`. pastore never imports another repo's code; subprocess only.
 
-<!-- doctrine-core:begin (source: AGENT_DOCTRINE_CORE.md in system-library; edit there, then run check.sh agents in system-library) -->
+<!-- doctrine-core:begin (source: AGENT_DOCTRINE_CORE.md in system-library; edit there, then run tools/check.sh agents) -->
 ## Operating doctrine (core)
 
 Loop: OBSERVE real state (the docs/map and the actual code or system, never memory of a prior
@@ -31,6 +31,10 @@ or abstractions. Delete only what you've proven unused, tests green before and a
 failing check to make it pass. A guard that is genuinely wrong (a false positive) may be fixed —
 say so openly. On anything safety-critical, P&L-critical or hard to reverse, weakening a guard is
 the user's call, not yours.
+
+**Push back, don't mirror.** Before agreeing with a plan or carrying out the user's choice, name its
+strongest objection, or say you looked and found none. Keep "I checked" apart from "I agree"; no praise.
+Yield to evidence, not pressure; a made decision stands (doctrine *Judgment and decisions*).
 
 **Ask first:** anything destructive or hard to reverse; outward-facing (push, publish, send, post,
 spend); on a safety-, P&L- or boot-critical path; that changes the schema or format of persisted
