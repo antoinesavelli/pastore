@@ -19,6 +19,7 @@ MIN_AVAILABLE_BYTES = 15 * 1024**3
 GPU_ALLOWLIST = frozenset(
     {"/usr/bin/cosmic-monitor", "/usr/local/lib/ollama/llama-server", "/usr/local/bin/ollama"}
 )
+GPU_UNIT_ALLOWLIST = frozenset({("sunshine", "app-dev.lizardbyte.app.Sunshine.service")})
 OLLAMA_URL = "http://127.0.0.1:11434"
 _APPS_QUERY = ("nvidia-smi", "--query-compute-apps=pid,process_name", "--format=csv,noheader")
 
@@ -94,7 +95,7 @@ def foreign_gpu_process(host: Host) -> str | None:
         if not sep:
             raise CheckError(f"unparseable compute-apps line: {line!r}")
         path = _exe_path(host, pid.strip(), name.strip())
-        if path not in GPU_ALLOWLIST:
+        if path not in GPU_ALLOWLIST and not _allowed_in_unit(host, pid.strip(), path):
             return path
     return None
 
@@ -106,6 +107,20 @@ def _exe_path(host: Host, pid: str, name: str) -> str:
     link = host.run(["readlink", "-e", f"/proc/{pid}/exe"])
     resolved = link.stdout.strip()
     return resolved if link.returncode == 0 and resolved.startswith("/") else name
+
+
+def _allowed_in_unit(host: Host, pid: str, name: str) -> bool:
+    """True when a bare `name` runs in the systemd unit GPU_UNIT_ALLOWLIST pairs it with, per /proc/<pid>/cgroup."""
+    units = {unit for allowed, unit in GPU_UNIT_ALLOWLIST if allowed == name}
+    if not units or not pid.isdigit():
+        return False
+    try:
+        cgroup = host.read_text(Path(f"/proc/{pid}/cgroup"))
+    except OSError:
+        return False
+    return any(
+        line.startswith("0::") and line.rsplit("/", 1)[-1] in units for line in cgroup.splitlines()
+    )
 
 
 def mem_available_bytes(host: Host) -> int:
