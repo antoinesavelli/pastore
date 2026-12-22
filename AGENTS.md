@@ -128,7 +128,7 @@ delete or recreate it.
 
 **Ask first:** any systemd unit or timer (`pastore.service` included); any edit outside the repository;
 Ollama configuration; deleting or recreating `.venv` (the live service runs from it); adding any consumer or job to `policy.yaml` (show the diff); a change to the `state.db` schema.
-**Never:** sudo, push or add a remote without the owner's say-so (`.githooks/pre-push` runs gitleaks over the whole history), reboot or apt; anything on the second host;
+**Never:** sudo, push or add a remote without the owner's say-so (`.githooks/pre-push` runs gitleaks over the whole history and refuses unpublished commits that name a data disk, D-057), reboot or apt; anything on the second host;
 `torra ask` / `torra run`; holdout-generation pruvera trials; a test that touches the real GPU or real Ollama.
 
 ## Definition of Done (per phase; full text `docs/agents/LOOP.md`)

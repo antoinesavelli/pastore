@@ -54,7 +54,7 @@ is `docs/STATUS.md`, and agent instructions are `AGENTS.md`.
 | `docs/DECISIONS.md` | Decisions and parked work |
 | `docs/STATUS.md` | Public status: phases, what is built, open items |
 | `LICENSE` | MIT |
-| `.githooks/` | `pre-commit` refuses credentials and `.githooks/refuse` paths (state databases, the dispatcher lock, the private `policy.yaml`); `pre-push` runs gitleaks over the whole history |
+| `.githooks/` | `pre-commit` refuses credentials and `.githooks/refuse` paths (state databases, the dispatcher lock, the private `policy.yaml`); `pre-push` runs gitleaks over the whole history and refuses unpublished commits that name a data disk of the machine (D-057) |
 | `.github/workflows/ci.yml` | `uv sync --locked`, ruff, ruff format, mypy, pytest on every push to `main` and every pull request |
 | `policy.example.yaml` | Placeholder policy and the human gate: hosts, the R21 source table, consumers, task+model pairs (`jobs:` holds the listed pairs), the optional `watch:` section of the foreign-workload watch. Copy it to `policy.yaml` (private, gitignored); the gateway unit reads that file too |
 | `pyproject.toml` · `uv.lock` | Package, pinned runtime (PyYAML, aiohttp) and dev tools, ruff / mypy / pytest config · locked dependencies |

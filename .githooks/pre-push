@@ -4,7 +4,22 @@
 set -euo pipefail
 command -v gitleaks >/dev/null || { echo "pre-push: gitleaks not on PATH; push blocked" >&2; exit 1; }
 root="$(git rev-parse --show-toplevel)"
+# This machine's data disks stay off the public line (D-057). They come from the mount table, so no
+# path is written here; no data disk found means no check, so blocked.
+disks="$(findmnt -lno TARGET | grep -E '^/(mnt|media)/[^/]+$')" \
+  || { echo "pre-push: no data disk in the mount table, cannot check for its path; push blocked" >&2; exit 1; }
 while read -r _ local_sha _ _; do
   [[ $local_sha =~ ^0+$ ]] && continue
+  # Only commits the remote lacks: two public ones already name a disk, and a push cannot undo that.
+  new=("$local_sha" --not --remotes="$1")
+  while read -r disk; do
+    # Assigned first, so `set -e` stops on a git failure instead of reading it as "no hit".
+    in_files="$(git -c log.showRoot=true log -m -S "$disk" --format=%h "${new[@]}")"
+    in_messages="$(git log -F --grep="$disk" --format=%h "${new[@]}")"
+    if [[ -n "$in_files$in_messages" ]]; then
+      echo "pre-push: unpublished commits name a data disk; push blocked:" $in_files $in_messages >&2
+      exit 1
+    fi
+  done <<<"$disks"
   gitleaks git --redact --no-banner --log-opts="$local_sha" "$root"
 done
