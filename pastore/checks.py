@@ -83,19 +83,29 @@ def ollama_ok(host: Host, url: str) -> bool:
 
 
 def foreign_gpu_process(host: Host) -> str | None:
-    """The first GPU compute process not on the allowlist, else None."""
+    """The first GPU compute process whose executable path is not on the allowlist, else None."""
     result = host.run(_APPS_QUERY)
     if result.returncode != 0:
         raise CheckError(f"nvidia-smi compute-apps query exited {result.returncode}")
     for line in result.stdout.splitlines():
         if not line.strip():
             continue
-        _, sep, name = line.partition(",")
+        pid, sep, name = line.partition(",")
         if not sep:
             raise CheckError(f"unparseable compute-apps line: {line!r}")
-        if name.strip() not in GPU_ALLOWLIST:
-            return name.strip()
+        path = _exe_path(host, pid.strip(), name.strip())
+        if path not in GPU_ALLOWLIST:
+            return path
     return None
+
+
+def _exe_path(host: Host, pid: str, name: str) -> str:
+    """The path nvidia-smi gave, else /proc/<pid>/exe; a bare name that does not resolve stays bare (foreign)."""
+    if "/" in name or not pid.isdigit():
+        return name
+    link = host.run(["readlink", "-e", f"/proc/{pid}/exe"])
+    resolved = link.stdout.strip()
+    return resolved if link.returncode == 0 and resolved.startswith("/") else name
 
 
 def mem_available_bytes(host: Host) -> int:

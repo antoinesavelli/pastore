@@ -8,7 +8,7 @@ front door (`pastore-gateway.service`, `:11434`) are user services on the workst
 (`pastore-executor-link.service`) reaches the second Ollama host. It is a single-user tool. The real `policy.yaml` is
 private and gitignored; `policy.example.yaml` is the placeholder the repo ships.
 
-**Tests.** About 1,600 tests (1,637 at the last full run), all against fakes: no test touches a real GPU, a real Ollama
+**Tests.** About 1,650 tests (1,650 at the last full run), all against fakes: no test touches a real GPU, a real Ollama
 or real systemd. ruff, `ruff format --check` and `mypy --strict` are clean. v5 was built in units by AI coding agents,
 each unit checked by a separate fresh reviewer against the tests and checks; the owner decides what is listed.
 
@@ -29,6 +29,8 @@ each unit checked by a separate fresh reviewer against the tests and checks; the
 ## Open items
 
 - The live interruption drill (check 14) and the soak run in Phase 8.
+- Sunshine (a desktop-streaming host) keeps a GPU context and is foreign under R11, so batch idles while it runs;
+  whether it joins the allowlist is the owner's call.
 - The foreign-workload watch windows and limits have no baseline and are the owner's to revisit (check 15).
 - `dispatcher.py` has a weak maintainability index in the owner's scorecard.
 - The job results of one consumer are written only at the end of a run, so its "resumable" is nominal.

@@ -100,6 +100,36 @@ def test_cosmic_monitor_and_llama_server_are_not_foreign() -> None:
     assert GPU_ALLOWLIST >= {"/usr/bin/cosmic-monitor", "/usr/local/lib/ollama/llama-server"}
 
 
+def test_a_bare_name_is_resolved_through_proc_exe() -> None:
+    env = Env(apps="6773, cosmic-monitor\n5678, /usr/local/lib/ollama/llama-server\n")
+    env.runner.results["readlink"] = RecordingRunner.ok("/usr/bin/cosmic-monitor\n")
+    assert foreign_gpu_process(env.host) is None
+    assert [c for c in env.runner.calls if c[0] == "readlink"] == [
+        ["readlink", "-e", "/proc/6773/exe"]
+    ]
+
+
+def test_a_bare_name_resolving_off_the_allowlist_is_foreign_by_its_path() -> None:
+    env = Env(apps="42, cosmic-monitor\n")
+    env.runner.results["readlink"] = RecordingRunner.ok("/tmp/cosmic-monitor\n")
+    assert foreign_gpu_process(env.host) == "/tmp/cosmic-monitor"
+
+
+def test_a_bare_name_that_does_not_resolve_stays_foreign() -> None:
+    env = Env(apps="42, cosmic-monitor\n")
+    env.runner.results["readlink"] = RecordingRunner.ok("", 1)
+    assert foreign_gpu_process(env.host) == "cosmic-monitor"
+    garbled = Env(apps="n/a, cosmic-monitor\n")
+    assert foreign_gpu_process(garbled.host) == "cosmic-monitor"
+    assert [c for c in garbled.runner.calls if c[0] == "readlink"] == []
+
+
+def test_a_path_from_nvidia_smi_is_used_as_given() -> None:
+    env = Env()
+    assert foreign_gpu_process(env.host) is None
+    assert [c for c in env.runner.calls if c[0] == "readlink"] == []
+
+
 def test_foreign_gpu_process_is_an_idle_reason() -> None:
     apps = GOOD_APPS + "999, /some/path\n"
     assert host_idle_reason(Env(apps=apps).host) == "gpu-foreign:/some/path"
