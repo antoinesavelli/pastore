@@ -134,22 +134,37 @@ def test_a_path_from_nvidia_smi_is_used_as_given() -> None:
 SUNSHINE_CGROUP = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-dev.lizardbyte.app.Sunshine.service\n"
 
 
-def _unreadable_exe_host(apps: str, cgroups: dict[str, str]) -> Host:
+def _unreadable_exe_host(
+    apps: str, cgroups: dict[str, str], links: dict[str, str] | None = None
+) -> Host:
+    """`readlink -e` fails for every pid (the Flatpak case); plain `readlink` gives `links[pid]`."""
     env = Env(apps=apps)
     env.runner.results["readlink"] = RecordingRunner.ok("", 1)
     files = {MODULE_VERSION_FILE: "580.178.04\n", MEMINFO: MEM_OK}
     files |= {Path(f"/proc/{pid}/cgroup"): text for pid, text in cgroups.items()}
+    links = {"77": "/app/bin/sunshine"} if links is None else links
+
+    def run(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if list(argv[:1]) == ["readlink"] and len(argv) == 2:
+            env.runner.calls.append(list(argv))
+            pid = argv[1].split("/")[2]
+            return (
+                RecordingRunner.ok(links[pid] + "\n") if pid in links else RecordingRunner.ok("", 1)
+            )
+        return env.runner(argv)
 
     def read(path: Path) -> str:
         if path in files:
             return files[path]
         raise FileNotFoundError(path)
 
-    return Host(run=env.runner, read_text=read, http_status=env.host.http_status)
+    return Host(run=run, read_text=read, http_status=env.host.http_status)
 
 
 def test_sunshine_in_its_own_unit_is_not_foreign() -> None:
-    assert ("sunshine", "app-dev.lizardbyte.app.Sunshine.service") in GPU_UNIT_ALLOWLIST
+    assert ("sunshine", "app-dev.lizardbyte.app.Sunshine.service", "/app/bin/sunshine") in (
+        GPU_UNIT_ALLOWLIST
+    )
     assert (
         foreign_gpu_process(_unreadable_exe_host("77, sunshine\n", {"77": SUNSHINE_CGROUP})) is None
     )
@@ -162,6 +177,13 @@ def test_sunshine_elsewhere_or_a_game_in_its_unit_is_foreign() -> None:
         foreign_gpu_process(_unreadable_exe_host("78, game\n", {"78": SUNSHINE_CGROUP})) == "game"
     )
     assert foreign_gpu_process(_unreadable_exe_host("77, sunshine\n", {})) == "sunshine"
+
+
+def test_a_sunshine_named_process_in_its_unit_with_another_executable_is_foreign() -> None:
+    cg = {"77": SUNSHINE_CGROUP}
+    other = _unreadable_exe_host("77, sunshine\n", cg, links={"77": "/tmp/sunshine"})
+    assert foreign_gpu_process(other) == "sunshine"
+    assert foreign_gpu_process(_unreadable_exe_host("77, sunshine\n", cg, links={})) == "sunshine"
 
 
 def test_foreign_gpu_process_is_an_idle_reason() -> None:

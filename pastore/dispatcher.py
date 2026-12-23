@@ -223,6 +223,10 @@ class Dispatcher(CriticalSections):
     def _read(self, active: Active, now: datetime, job: JobRow, code: int) -> None:
         spec = active.spec
         env = {**self._env(spec), RUN_DIR_ENV: str(active.run_dir.out)}
+        if (
+            spec.model_env
+        ):  # D-060: the reader checks one (task, model) pair's run, so it needs the model
+            env[spec.model_env] = active.model
         reader_rc = self.deps.run_in(spec.reader.argv, spec.cwd, env).returncode
         if reader_rc != 0 or not isinstance(spec.reader, RunReader):
             status = "reader-failed" if reader_rc != 0 else "awaiting-review"

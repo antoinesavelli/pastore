@@ -19,7 +19,11 @@ MIN_AVAILABLE_BYTES = 15 * 1024**3
 GPU_ALLOWLIST = frozenset(
     {"/usr/bin/cosmic-monitor", "/usr/local/lib/ollama/llama-server", "/usr/local/bin/ollama"}
 )
-GPU_UNIT_ALLOWLIST = frozenset({("sunshine", "app-dev.lizardbyte.app.Sunshine.service")})
+# (name, systemd user unit, /proc/<pid>/exe link text): a Flatpak app's link names a path inside its
+# own mount namespace, so it does not resolve on the host (D-059).
+GPU_UNIT_ALLOWLIST = frozenset(
+    {("sunshine", "app-dev.lizardbyte.app.Sunshine.service", "/app/bin/sunshine")}
+)
 OLLAMA_URL = "http://127.0.0.1:11434"
 _APPS_QUERY = ("nvidia-smi", "--query-compute-apps=pid,process_name", "--format=csv,noheader")
 
@@ -110,17 +114,21 @@ def _exe_path(host: Host, pid: str, name: str) -> str:
 
 
 def _allowed_in_unit(host: Host, pid: str, name: str) -> bool:
-    """True when a bare `name` runs in the systemd unit GPU_UNIT_ALLOWLIST pairs it with, per /proc/<pid>/cgroup."""
-    units = {unit for allowed, unit in GPU_UNIT_ALLOWLIST if allowed == name}
-    if not units or not pid.isdigit():
+    """True when a bare `name` runs in the systemd unit GPU_UNIT_ALLOWLIST pairs it with (per
+    /proc/<pid>/cgroup) and its /proc/<pid>/exe link reads exactly the paired text."""
+    pairs = {(unit, link) for allowed, unit, link in GPU_UNIT_ALLOWLIST if allowed == name}
+    if not pairs or not pid.isdigit():
         return False
     try:
         cgroup = host.read_text(Path(f"/proc/{pid}/cgroup"))
     except OSError:
         return False
-    return any(
-        line.startswith("0::") and line.rsplit("/", 1)[-1] in units for line in cgroup.splitlines()
-    )
+    units = {line.rsplit("/", 1)[-1] for line in cgroup.splitlines() if line.startswith("0::")}
+    if not any(unit in units for unit, _ in pairs):
+        return False
+    link = host.run(["readlink", f"/proc/{pid}/exe"])
+    text = link.stdout.strip()
+    return link.returncode == 0 and any(unit in units and text == want for unit, want in pairs)
 
 
 def mem_available_bytes(host: Host) -> int:

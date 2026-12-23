@@ -532,7 +532,8 @@ def test_readers_and_checks_get_no_dispatcher_secrets(tmp_path: Path) -> None:
     check_env, reader_env = rig.run_in_envs[0], rig.run_in_envs[-1]
     assert check_env == {"PATH": "/usr/bin", "MODEL": "m"}
     assert "SECRET_TOKEN" not in reader_env and reader_env["PASTORE_RUN_DIR"].endswith("/out")
-    assert reader_env.keys() == {*check_env, "PASTORE_RUN_DIR"}
+    assert reader_env.keys() == {*check_env, "PASTORE_RUN_DIR", spec.model_env}
+    assert reader_env[spec.model_env] == MODEL  # D-060: the pair's model, as the job got it
 
 
 def test_a_manifest_edit_reruns_a_done_one_shot(tmp_path: Path) -> None:
