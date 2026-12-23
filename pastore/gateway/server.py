@@ -56,6 +56,7 @@ SKIP_AUTO_HEADERS = ("Accept", "Accept-Encoding", "Content-Type", "User-Agent")
 CONNECT_TIMEOUT_S = 3.0
 UPSTREAM_IDLE_S = 300.0
 MAX_BODY_BYTES = 64 * 1024 * 1024
+REQUEST_READ_S = 60.0
 MODEL_PARSE_MAX_BYTES = 1024 * 1024
 CLIENT_CLOSED = 499
 STATUS_PATH = "/pastore/status"
@@ -187,6 +188,7 @@ class _Gateway:
         starve_after_s: float,
         started_at: str,
         proc: Path,
+        request_read_s: float = REQUEST_READ_S,
     ) -> None:
         self._policy = policy
         self._started_at = started_at
@@ -195,6 +197,7 @@ class _Gateway:
         self._state_paths = state_paths
         self._clock = clock
         self._log = log
+        self._read_timeout_s = request_read_s
         self._queues = {
             name: HostQueue(
                 name,
@@ -265,9 +268,10 @@ class _Gateway:
         journal = _Journal()
         try:
             peer, local = _endpoints(request)
-            body = await request.read()
+            declared = request.content_length
+            if declared is not None and declared > MAX_BODY_BYTES:
+                raise web.HTTPRequestEntityTooLarge(MAX_BODY_BYTES, declared)
             loop = asyncio.get_running_loop()
-            journal.model = await loop.run_in_executor(None, _model_of, body)
             who = await loop.run_in_executor(None, self._attribute, peer, local)
             journal.level, journal.source = who.level.name.lower(), _token(who.source)
             journal.host = await loop.run_in_executor(None, self._host_for, who)
@@ -275,6 +279,8 @@ class _Gateway:
             grant = await queue.acquire(who.level, journal.source)
             journal.granted = self._clock()
             try:
+                body = await self._read_body(request)
+                journal.model = await loop.run_in_executor(None, _model_of, body)
                 return await self._relay(
                     request, self._policy.hosts[journal.host].url, body, journal
                 )
@@ -291,6 +297,18 @@ class _Gateway:
             raise
         finally:
             self._write_journal(journal, started)
+
+    async def _read_body(self, request: web.Request) -> bytes:
+        """Read the body once a slot is held, bounded so a slow client cannot keep the slot it was granted.
+
+        The body is read after the queue slot is acquired, so a request waiting in the queue buffers nothing; a
+        stalled upload becomes a 408 that frees the slot instead of holding it open.
+        """
+        try:
+            async with asyncio.timeout(self._read_timeout_s):
+                return await request.read()
+        except TimeoutError as exc:
+            raise web.HTTPRequestTimeout(text="the request body stalled") from exc
 
     def _write_journal(self, journal: _Journal, started: float) -> None:
         now = self._clock()
@@ -373,6 +391,7 @@ def make_app(
     started_at: str,
     starve_after_s: float = STARVE_AFTER_S,
     upstream_idle_s: float = UPSTREAM_IDLE_S,
+    request_read_s: float = REQUEST_READ_S,
     proc: Path = Path("/proc"),
 ) -> web.Application:
     """Build the gateway application; the caller runs it with `handler_cancellation=True`.
@@ -381,7 +400,9 @@ def make_app(
     run that a gateway restart cut short (D-050 (4)). A relayed reply that gets no bytes from the upstream for
     `upstream_idle_s` is ended. `proc` is where the refused routes' peer check reads the host's own addresses.
     """
-    gateway = _Gateway(policy, attribute, state_paths, clock, log, starve_after_s, started_at, proc)
+    gateway = _Gateway(
+        policy, attribute, state_paths, clock, log, starve_after_s, started_at, proc, request_read_s
+    )
     app = web.Application(client_max_size=MAX_BODY_BYTES, handler_args={"auto_decompress": False})
     app[UPSTREAM_IDLE] = upstream_idle_s
     app.cleanup_ctx.append(_upstream_session)

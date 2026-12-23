@@ -165,6 +165,7 @@ async def rig(
     clock: Callable[[], float] = time.monotonic,
     state_paths: StatePaths | None = None,
     upstream_idle_s: float = UPSTREAM_IDLE_S,
+    request_read_s: float = server.REQUEST_READ_S,
     proc: Path | None = None,
 ) -> AsyncIterator[Rig]:
     async with AsyncExitStack() as stack:
@@ -186,6 +187,7 @@ async def rig(
             started_at=STARTED_AT,
             starve_after_s=starve_after_s,
             upstream_idle_s=upstream_idle_s,
+            request_read_s=request_read_s,
             proc=proc or tmp_path / "no-proc",
         )
         cancelled: list[str] = []
@@ -411,8 +413,8 @@ def test_a_gated_body_over_64_mib_gets_413_with_one_journal_line(tmp_path: Path)
                 assert resp.status == 413
             await r.wait_journal(1)
             (entry,) = r.journal()
-            assert entry["status"] == "413" and entry["host"] == "-"
-            assert not r.attribution.calls and not r.fakes[WORKSTATION].requests
+            assert entry["status"] == "413" and entry["host"] == WORKSTATION
+            assert len(r.attribution.calls) == 1 and not r.fakes[WORKSTATION].requests
             await r.wait_idle()
 
     run(scenario())
@@ -476,7 +478,7 @@ def test_an_attribution_failure_answers_500_and_still_writes_one_journal_line(
         async with rig(tmp_path) as r:
             assert (await r.send("POST", "/api/chat", CHAT)).status == 500
             (entry,) = r.journal()
-            assert (entry["status"], entry["level"], entry["model"]) == ("500", "-", "m")
+            assert (entry["status"], entry["level"], entry["model"]) == ("500", "-", "-")
             await r.wait_idle()
 
     run(scenario())
@@ -807,15 +809,18 @@ def test_check7_a_client_that_hangs_up_while_queued_frees_its_place(tmp_path: Pa
             gone.cancel()
             await r.wait_queued("batch", 1)
             await r.wait_journal(1)
-            assert r.entry("m-B") == {
-                "level": "batch",
-                "source": "src",
-                "model": "m-B",
-                "host": WORKSTATION,
-                "wait_ms": "1000",
-                "run_ms": "0",
-                "status": "hangup",
-            }
+            hangup = [e for e in r.journal() if e["status"] == "hangup"]
+            assert hangup == [
+                {
+                    "level": "batch",
+                    "source": "src",
+                    "model": "-",
+                    "host": WORKSTATION,
+                    "wait_ms": "1000",
+                    "run_ms": "0",
+                    "status": "hangup",
+                }
+            ]
             clock.now = 2.5
             fake.release.set()
             await asyncio.gather(first, third)
@@ -1607,5 +1612,75 @@ def test_f1_a_loopback_caller_with_a_local_host_still_reaches_refused_routes(
                 "/api/delete",
             ]
             assert not [line for line in r.lines if line.startswith("refused")]
+
+    run(scenario())
+
+
+def test_f2_a_queued_request_body_is_not_read_until_it_has_a_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The body is read only after a slot is acquired, so a queued request buffers nothing. A holds the one slot
+    while B waits; B's body (hence its model) is not parsed until A releases and B is granted the slot."""
+    seen: list[str] = []
+    real = server._model_of
+
+    def spy(body: bytes) -> str:
+        model = real(body)
+        seen.append(model)
+        return model
+
+    monkeypatch.setattr(server, "_model_of", spy)
+
+    async def scenario() -> None:
+        async with rig(tmp_path, [who(Level.CODING), who(Level.CODING)]) as r:
+            r.fakes[WORKSTATION].hold = True
+            r.chat("a", "A")
+            await r.fakes[WORKSTATION].wait_for_requests(1)
+            r.chat("b", "B")
+            await r.wait_queued("coding", 1)
+            assert seen == ["A"]
+            r.fakes[WORKSTATION].release.set()
+            await r.wait_idle()
+            assert sorted(seen) == ["A", "B"]
+
+    run(scenario())
+
+
+def test_f2_an_oversize_declared_body_is_refused_before_a_slot(tmp_path: Path) -> None:
+    """A gated request whose Content-Length exceeds the cap is 413'd before attribution or a slot (the declared
+    length is checked up front), so it never attributes the caller or takes a queue place."""
+
+    async def scenario() -> None:
+        async with rig(tmp_path, [who(Level.REINS)]) as r:
+            oversize = b"x" * (server.MAX_BODY_BYTES + 1)
+            async with r.client.post(r.url + "/api/chat", data=oversize) as resp:
+                assert resp.status == 413
+            await r.wait_journal(1)
+            (entry,) = r.journal()
+            assert entry["status"] == "413" and entry["host"] == "-"
+            assert not r.attribution.calls and not r.fakes[WORKSTATION].requests
+
+    run(scenario())
+
+
+def test_f2_a_slow_upload_cannot_hold_a_slot_past_the_read_timeout(tmp_path: Path) -> None:
+    """A client that takes a slot then stalls mid-upload has the slot freed at the read timeout, so a slow
+    uploader cannot tie up a host slot. The stalled request is journalled 408 and the slot returns to idle even
+    though the client sends no more of its body (the body read, not the relay, is what the timeout bounds)."""
+
+    async def scenario() -> None:
+        async with rig(tmp_path, [who(Level.REINS)], request_read_s=0.2) as r:
+            host, port = r.url.removeprefix("http://").split(":")
+            _, writer = await asyncio.open_connection(host, int(port))
+            writer.write(
+                b"POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                b"Content-Type: application/json\r\nContent-Length: 65536\r\n\r\n"
+                b'{"model": "m"'
+            )
+            await writer.drain()
+            await r.wait_journal(1)
+            assert r.journal()[0]["status"] == "408"
+            await r.wait_idle()
+            writer.close()
 
     run(scenario())
