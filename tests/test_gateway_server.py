@@ -1572,3 +1572,40 @@ def test_the_refusal_line_is_one_sanitised_line_and_a_gone_client_is_refused(
 )
 def test_on_this_machine(tmp_path: Path, peer: str, local: str, expected: bool) -> None:
     assert on_this_machine(peer, local, host_proc(tmp_path)) is expected
+
+
+def test_f1_a_loopback_caller_with_a_foreign_host_is_refused_a_refused_route(
+    tmp_path: Path,
+) -> None:
+    """DNS-rebinding guard: a loopback peer whose Host is a non-local name (a rebound browser) is refused the
+    model-changing routes, though its peer IP is loopback and would otherwise count as on this machine."""
+
+    async def scenario() -> None:
+        async with rig(tmp_path) as r:
+            reply = await r.send(
+                "POST", "/api/pull", {"model": "x"}, headers={"Host": "attacker.example"}
+            )
+            assert reply.status == 403 and json.loads(reply.body) == REFUSED
+            assert r.fakes[WORKSTATION].requests == []
+            assert r.lines == ["refused route=/api/pull peer=127.0.0.1"]
+
+    run(scenario())
+
+
+def test_f1_a_loopback_caller_with_a_local_host_still_reaches_refused_routes(
+    tmp_path: Path,
+) -> None:
+    """A genuine local caller (loopback peer, Host 127.0.0.1 or localhost) still reaches the refused routes."""
+
+    async def scenario() -> None:
+        async with rig(tmp_path) as r:
+            for host in ("127.0.0.1:11434", "localhost"):
+                reply = await r.send("POST", "/api/delete", {"model": "x"}, headers={"Host": host})
+                assert reply.status != 403
+            assert [x.target for x in r.fakes[WORKSTATION].requests] == [
+                "/api/delete",
+                "/api/delete",
+            ]
+            assert not [line for line in r.lines if line.startswith("refused")]
+
+    run(scenario())

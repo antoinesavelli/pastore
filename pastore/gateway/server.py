@@ -97,6 +97,27 @@ def on_this_machine(peer: str, local: str, proc: Path) -> bool:
     return ip is not None and (ip in DOCKER_NET or is_local(ip, _ip(local), proc))
 
 
+def _host_name(host_header: str) -> str:
+    """The host part of a Host header, lower-cased, without the port; an IPv6 literal keeps its brackets stripped."""
+    host = host_header.strip().lower()
+    if host.startswith("["):
+        return host[1 : host.index("]")] if "]" in host else host[1:]
+    return host.split(":", 1)[0]
+
+
+def host_is_local(host_header: str) -> bool:
+    """A Host header that names this machine: empty, localhost, or a loopback IP literal.
+
+    DNS-rebinding guard: a browser a hostile page has rebound to a loopback address still sends the attacker's name
+    in Host, so a loopback peer whose Host is a foreign name is treated as off this machine for the refused routes.
+    """
+    name = _host_name(host_header)
+    if name in ("", "localhost"):
+        return True
+    ip = _ip(name)
+    return ip is not None and ip.is_loopback
+
+
 def _token(value: str) -> str:
     """A space-free journal value: unsafe characters become `_`, at most 100 characters, `-` when empty."""
     return UNSAFE.sub("_", value)[:100] or "-"
@@ -230,9 +251,10 @@ class _Gateway:
             (peer, _), (local, _) = _endpoints(request)
         except ConnectionResetError:
             peer = local = ""
-        if await asyncio.get_running_loop().run_in_executor(
+        on_machine = await asyncio.get_running_loop().run_in_executor(
             None, on_this_machine, peer, local, self._proc
-        ):
+        )
+        if on_machine and (not is_loopback(peer) or host_is_local(request.headers.get("Host", ""))):
             return None
         self._log(f"refused route={_token(path)} peer={_token(peer)}")
         error = "this route is refused from off this machine"
