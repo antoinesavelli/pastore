@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+import socket
 import sqlite3
 import threading
 import time
@@ -16,6 +17,7 @@ from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, NamedTuple
 from unittest.mock import Mock
 
@@ -30,6 +32,7 @@ from pastore.gateway.server import (
     CLIENT_CLOSED,
     SESSION,
     UPSTREAM_IDLE_S,
+    host_is_known,
     is_loopback,
     make_app,
     on_this_machine,
@@ -166,6 +169,9 @@ async def rig(
     state_paths: StatePaths | None = None,
     upstream_idle_s: float = UPSTREAM_IDLE_S,
     request_read_s: float = server.REQUEST_READ_S,
+    client_stall_s: float = server.CLIENT_STALL_S,
+    body_room_bytes: int = server.BODY_ROOM_BYTES,
+    gateway_names: tuple[str, ...] = (),
     proc: Path | None = None,
 ) -> AsyncIterator[Rig]:
     async with AsyncExitStack() as stack:
@@ -179,7 +185,7 @@ async def rig(
         lines: list[str] = []
         attribution = ScriptedAttribution(script or [])
         app = make_app(
-            Policy(hosts, (), {}, ()),
+            Policy(hosts, (), {}, (), gateway_names=gateway_names),
             attribution,
             state_paths=state_paths or default_paths(tmp_path),
             clock=clock,
@@ -188,6 +194,8 @@ async def rig(
             starve_after_s=starve_after_s,
             upstream_idle_s=upstream_idle_s,
             request_read_s=request_read_s,
+            client_stall_s=client_stall_s,
+            body_room_bytes=body_room_bytes,
             proc=proc or tmp_path / "no-proc",
         )
         cancelled: list[str] = []
@@ -333,7 +341,7 @@ def test_the_raw_path_and_query_reach_the_upstream_unchanged(tmp_path: Path) -> 
 
     async def scenario() -> None:
         async with rig(tmp_path) as r:
-            request = f"GET {target} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+            request = f"GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
             assert (await raw_exchange(r.url, request.encode())).startswith(b"HTTP/1.1 200")
             assert [x.target for x in r.fakes[WORKSTATION].requests] == [target]
 
@@ -514,7 +522,9 @@ def test_a_percent_encoded_gated_path_sent_raw_is_still_gated(tmp_path: Path) ->
             held = r.chat("A")
             await fake.wait_for_requests(1)
             body = json.dumps(CHAT)
-            head = f"POST /api/%63hat HTTP/1.1\r\nHost: x\r\nContent-Length: {len(body)}\r\n"
+            head = (
+                f"POST /api/%63hat HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {len(body)}\r\n"
+            )
             reader, writer = await asyncio.open_connection(
                 *r.url.removeprefix("http://").split(":")
             )
@@ -814,7 +824,7 @@ def test_check7_a_client_that_hangs_up_while_queued_frees_its_place(tmp_path: Pa
                 {
                     "level": "batch",
                     "source": "src",
-                    "model": "-",
+                    "model": "m-B",
                     "host": WORKSTATION,
                     "wait_ms": "1000",
                     "run_ms": "0",
@@ -1344,9 +1354,7 @@ def peer_is(monkeypatch: pytest.MonkeyPatch, peer: str, local: str = "192.0.2.1"
 
 
 async def raw_status(r: Rig, method: str, target: str) -> int:
-    head = (
-        f"{method} {target} HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-    )
+    head = f"{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     return int((await raw_exchange(r.url, head.encode())).split(b" ", 2)[1])
 
 
@@ -1428,6 +1436,11 @@ def test_refused_routes_are_relayed_from_this_machine(
         ("GET", "/api/experimental/web_fetch"),
         ("POST", "/api/experimental//web_search/"),
         ("POST", "/api/experimental/web%5Ffetch?x=1"),
+        ("POST", "/v1/../api/pull"),
+        ("POST", "/v1/%2e%2e/api/delete"),
+        ("POST", "/v1/..%2Fapi/pull"),
+        ("POST", "/v1//../api/signout"),
+        ("POST", "/v1/x/../../api/user/keys/abc"),
     ],
 )
 def test_refused_variants_and_any_method_are_refused_off_this_machine(
@@ -1579,36 +1592,87 @@ def test_on_this_machine(tmp_path: Path, peer: str, local: str, expected: bool) 
     assert on_this_machine(peer, local, host_proc(tmp_path)) is expected
 
 
-def test_f1_a_loopback_caller_with_a_foreign_host_is_refused_a_refused_route(
-    tmp_path: Path,
+# --- the Host name check on every route (D-063) ----------------------------------------------------------------
+
+FOREIGN = "attacker.example"
+HOST_REFUSAL = {
+    "error": f"this gateway does not go by the host name {FOREIGN}: call it by IP address or as localhost, or add"
+    f" {FOREIGN} to gateway_names in policy.yaml and restart pastore-gateway"
+}
+HOST_HINT = "(to allow this name, add it to gateway_names in policy.yaml and restart the gateway)"
+
+
+@pytest.mark.parametrize(
+    ("peer", "local"),
+    [
+        ("127.0.0.1", "127.0.0.1"),
+        ("192.0.2.167", "192.0.2.167"),
+        ("172.17.0.1", "172.17.0.1"),
+        (LAN, "192.0.2.1"),
+    ],
+)
+def test_invariant_a_foreign_host_name_is_refused_on_every_route_from_every_peer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, peer: str, local: str
 ) -> None:
-    """DNS-rebinding guard: a loopback peer whose Host is a non-local name (a rebound browser) is refused the
-    model-changing routes, though its peer IP is loopback and would otherwise count as on this machine."""
+    """DNS-rebinding guard: a browser a hostile page has pointed at this machine still sends the page's own name in
+    Host. Whatever the peer address (loopback, this host's own address, the docker bridge, the LAN) and whatever
+    the route (inference, read, model-changing, the status page), the request is refused before anything else."""
+    routes = [
+        ("POST", "/api/chat"),
+        ("POST", "/v1/chat/completions"),
+        ("GET", "/api/tags"),
+        ("POST", "/api/show"),
+        ("POST", "/api/pull"),
+        ("DELETE", "/api/delete"),
+        ("GET", "/pastore/status"),
+    ]
+    peer_is(monkeypatch, peer, local)
 
     async def scenario() -> None:
-        async with rig(tmp_path) as r:
-            reply = await r.send(
-                "POST", "/api/pull", {"model": "x"}, headers={"Host": "attacker.example"}
-            )
-            assert reply.status == 403 and json.loads(reply.body) == REFUSED
-            assert r.fakes[WORKSTATION].requests == []
-            assert r.lines == ["refused route=/api/pull peer=127.0.0.1"]
+        async with rig(tmp_path, proc=host_proc(tmp_path)) as r:
+            for method, path in routes:
+                body = None if method == "GET" else CHAT
+                reply = await r.send(method, path, body, headers={"Host": f"{FOREIGN}:11434"})
+                assert reply.status == 403 and json.loads(reply.body) == HOST_REFUSAL
+            assert r.fakes[WORKSTATION].requests == [] and not r.attribution.calls
+            assert r.lines == [
+                f"refused host={FOREIGN} peer={peer} route={path} {HOST_HINT}" for _, path in routes
+            ]
 
     run(scenario())
 
 
-def test_f1_a_loopback_caller_with_a_local_host_still_reaches_refused_routes(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    "host",
+    [
+        "127.0.0.1:11434",
+        "localhost",
+        "LOCALHOST.:11434",
+        "[::1]:11434",
+        "192.0.2.167",
+        "workstation:11434",
+        "Workstation.",
+    ],
+)
+def test_an_ip_localhost_or_policy_listed_host_reaches_every_kind_of_route(
+    tmp_path: Path, host: str
 ) -> None:
-    """A genuine local caller (loopback peer, Host 127.0.0.1 or localhost) still reaches the refused routes."""
+    """A caller that names the gateway by an IP address, `localhost` or a name in the policy's `gateway_names` is
+    served as before: inference, a read route, a model-changing route (the peer is loopback) and the status page."""
 
     async def scenario() -> None:
-        async with rig(tmp_path) as r:
-            for host in ("127.0.0.1:11434", "localhost"):
-                reply = await r.send("POST", "/api/delete", {"model": "x"}, headers={"Host": host})
-                assert reply.status != 403
+        async with rig(tmp_path, [who(Level.REINS)], gateway_names=("workstation",)) as r:
+            named = {"Host": host}
+            replies = [
+                await r.send("POST", "/api/chat", CHAT, headers=named),
+                await r.send("GET", "/api/tags", headers=named),
+                await r.send("DELETE", "/api/delete", {"model": "x"}, headers=named),
+                await r.send("GET", "/pastore/status", headers=named),
+            ]
+            assert [reply.status for reply in replies] == [200, 200, 200, 200]
             assert [x.target for x in r.fakes[WORKSTATION].requests] == [
-                "/api/delete",
+                "/api/chat",
+                "/api/tags",
                 "/api/delete",
             ]
             assert not [line for line in r.lines if line.startswith("refused")]
@@ -1616,32 +1680,263 @@ def test_f1_a_loopback_caller_with_a_local_host_still_reaches_refused_routes(
     run(scenario())
 
 
-def test_f2_a_queued_request_body_is_not_read_until_it_has_a_slot(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The body is read only after a slot is acquired, so a queued request buffers nothing. A holds the one slot
-    while B waits; B's body (hence its model) is not parsed until A releases and B is granted the slot."""
-    seen: list[str] = []
-    real = server._model_of
-
-    def spy(body: bytes) -> str:
-        model = real(body)
-        seen.append(model)
-        return model
-
-    monkeypatch.setattr(server, "_model_of", spy)
+def test_the_refusal_advises_listing_only_a_name_the_policy_would_accept(tmp_path: Path) -> None:
+    """`a..b` is not a host name `gateway_names` may hold, so neither the answer nor the journal line says to add it
+    (advice that would make the policy fail to load); an underscore name is one, and it passes once listed."""
 
     async def scenario() -> None:
-        async with rig(tmp_path, [who(Level.CODING), who(Level.CODING)]) as r:
-            r.fakes[WORKSTATION].hold = True
-            r.chat("a", "A")
-            await r.fakes[WORKSTATION].wait_for_requests(1)
-            r.chat("b", "B")
-            await r.wait_queued("coding", 1)
-            assert seen == ["A"]
-            r.fakes[WORKSTATION].release.set()
+        async with rig(tmp_path, gateway_names=("my_box",)) as r:
+            reply = await r.send("GET", "/api/tags", headers={"Host": "a..b:11434"})
+            assert reply.status == 403 and json.loads(reply.body) == {
+                "error": "this gateway does not go by the host name a..b: call it by IP address or as localhost"
+            }
+            assert r.lines == ["refused host=a..b peer=127.0.0.1 route=/api/tags"]
+            assert (
+                await r.send("GET", "/api/tags", headers={"Host": "My_Box:11434"})
+            ).status == 200
+
+    run(scenario())
+
+
+def test_a_request_with_no_host_header_is_served(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with rig(tmp_path) as r:
+            answer = await raw_exchange(r.url, b"GET /api/tags HTTP/1.0\r\n\r\n")
+            assert answer.startswith(b"HTTP/1.0 200")
+
+    run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("header", "known"),
+    [
+        ("", True),
+        ("localhost", True),
+        ("localhost:11434", True),
+        ("127.0.0.1", True),
+        ("10.0.0.5:11434", True),
+        ("[fe80::1]:11434", True),
+        (f"[::1].{FOREIGN}", False),
+        ("workstation", True),
+        ("WORKSTATION.:11434", True),
+        (FOREIGN, False),
+        (f"workstation.{FOREIGN}", False),
+        (f"localhost.{FOREIGN}:11434", False),
+        (f"127.0.0.1.{FOREIGN}", False),
+        ("2130706433", False),
+        ("host.docker.internal", False),
+    ],
+)
+def test_host_is_known(header: str, known: bool) -> None:
+    assert host_is_known(header, frozenset({"workstation"})) is known
+
+
+# --- a request's body is read before it may queue, in bounded memory (D-064) -----------------------------------
+
+
+async def raw_post(
+    r: Rig, sent: bytes, declared: int | None = None, *, limit: int = 2**16
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    """Open `POST /api/chat` on a raw connection announcing `declared` body bytes (default: all of `sent`), send `sent`, and leave the answer unread."""
+    host, port = r.url.removeprefix("http://").split(":")
+    reader, writer = await asyncio.open_connection(host, int(port), limit=limit)
+    length = len(sent) if declared is None else declared
+    head = f"POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: {length}\r\n\r\n"
+    writer.write(head.encode() + sent)
+    await writer.drain()
+    return reader, writer
+
+
+def test_invariant_a_caller_that_has_not_sent_its_body_holds_no_slot(tmp_path: Path) -> None:
+    """Four top-level callers each announce a 64 KiB body and send none of it. They hold neither the one slot nor
+    any of the body room (1 KiB here, less than one announcement), so a later, lower-level request is answered at
+    once instead of waiting out their read limit one after the other (D-064; they held the slot before it)."""
+
+    async def scenario() -> None:
+        script = [who(Level.REINS)] * 4 + [who(Level.CODING)]
+        async with rig(tmp_path, script, request_read_s=30.0, body_room_bytes=1024) as r:
+            stalled = [await raw_post(r, b"", 65536) for _ in range(4)]
+            async with asyncio.timeout(5):
+                while len(r.attribution.calls) < 4:
+                    await asyncio.sleep(0.005)
+            async with asyncio.timeout(3):
+                reply = await r.send("POST", "/api/chat", CHAT)
+            assert reply.status == 200
+            state = (await r.status())["hosts"][WORKSTATION]
+            assert state["in_flight"] == 0 and not any(state["queued"].values())
+            assert [(e["level"], e["status"]) for e in r.journal()] == [("coding", "200")]
+            for _, writer in stalled:
+                writer.close()
+
+    run(scenario())
+
+
+def test_a_stalled_upload_gets_408_at_the_read_limit_and_gives_its_room_back(
+    tmp_path: Path,
+) -> None:
+    """A caller that sends 13 bytes of its body and stalls is ended with 408 at the read limit without ever having
+    a slot (run 0 ms, nothing reaches the upstream); the room those bytes held is free again, so a 30-byte request
+    of the same source fits the 40 bytes one source may hold."""
+
+    async def scenario() -> None:
+        script = [who(Level.REINS), who(Level.REINS)]
+        async with rig(tmp_path, script, request_read_s=0.2, body_room_bytes=80) as r:
+            _, writer = await raw_post(r, b'{"model": "m"', 65536)
+            await r.wait_journal(1)
+            (entry,) = r.journal()
+            assert (entry["status"], entry["run_ms"], entry["host"]) == ("408", "0", WORKSTATION)
+            assert r.fakes[WORKSTATION].requests == []
+            assert (await r.send("POST", "/api/chat", CHAT)).status == 200
+            writer.close()
+
+    run(scenario())
+
+
+def test_a_partly_sent_body_holds_only_the_bytes_that_arrived(tmp_path: Path) -> None:
+    """A caller that sends 900 KiB of an announced 1 MiB and stalls holds 900 KiB of its source's 1 MiB share, not
+    the megabyte it announced: 100 KiB more from that source still fits, 200 KiB does not, and when the stalled
+    caller goes away its share is free again."""
+    kib = 1024
+
+    async def scenario() -> None:
+        async with rig(
+            tmp_path, [who(Level.REINS)] * 50, request_read_s=30.0, body_room_bytes=2 * MIB
+        ) as r:
+            _, writer = await raw_post(r, b"x" * (900 * kib), MIB)
+            await wait_held(r, 900 * kib)
+            assert (await r.send("POST", "/api/embed", b"x" * (200 * kib))).status == 503
+            assert any(line.startswith("bodies-full source=src ") for line in r.lines)
+            assert (await r.send("POST", "/api/embed", b"x" * (100 * kib))).status == 200
+            writer.close()
+            async with asyncio.timeout(5):
+                while not any(e["status"] == "hangup" for e in r.journal()):
+                    await asyncio.sleep(0.005)
+            assert (await r.send("POST", "/api/embed", b"x" * (200 * kib))).status == 200
+
+    run(scenario())
+
+
+def room_of(r: Rig) -> Any:
+    """The gateway's body room, for a test that must wait until the gateway has taken in what a caller sent."""
+    (route,) = r.app.router.routes()
+    return route.handler.__self__._room
+
+
+async def wait_held(r: Rig, total: int) -> None:
+    async with asyncio.timeout(5):
+        while room_of(r)._total != total:
+            await asyncio.sleep(0.005)
+
+
+def test_invariant_stalled_uploads_cannot_keep_the_body_room_from_other_callers(
+    tmp_path: Path,
+) -> None:
+    """Two sources each send all but 1 KiB of a 2 MiB body and stall, which fills the 4 MiB room to within 2 KiB.
+    A third caller's 1 MiB request is still served: the unfinished body fed least recently gives way (503 saying
+    so, a `body-dropped` line), and only that one; the other stalled body keeps its place."""
+    part = 2 * MIB - 1024
+
+    async def scenario() -> None:
+        script = [who(Level.REINS, "a"), who(Level.REINS, "b"), who(Level.CODING, "c")]
+        async with rig(tmp_path, script, request_read_s=30.0, body_room_bytes=4 * MIB) as r:
+            first, first_writer = await raw_post(r, b"x" * part, 2 * MIB)
+            await wait_held(r, part)
+            _, second_writer = await raw_post(r, b"x" * part, 2 * MIB)
+            await wait_held(r, 2 * part)
+            assert (await r.send("POST", "/api/embed", b"x" * MIB)).status == 200
+            answer = await asyncio.wait_for(first.readuntil(b"}"), 5)
+            assert answer.startswith(b"HTTP/1.1 503") and server.DROPPED.encode() in answer
+            assert [line for line in r.lines if not line.startswith("request ")] == [
+                f"body-dropped source=a bytes={part}"
+            ]
+            assert sorted((e["source"], e["status"]) for e in r.journal()) == [
+                ("a", "503"),
+                ("c", "200"),
+            ]
+            await wait_held(r, part)
+            first_writer.close()
+            second_writer.close()
+
+    run(scenario())
+
+
+def test_the_unfinished_body_fed_least_recently_goes_first_and_never_the_newcomers_own() -> None:
+    """`a` arrived first but was fed again after `b`, so `b` makes room for `c`. Then `a` is the least recently fed,
+    and its own next piece makes `c` go, not itself."""
+    lines: list[str] = []
+    room = server._BodyRoom(100, lines.append)
+    a, b, c, d = (server._Upload(source) for source in "abcd")
+    for upload, size in ((a, 20), (b, 40), (a, 20), (c, 30), (d, 25), (a, 10)):
+        room.take(upload, b"x" * size)
+    assert lines == ["body-dropped source=b bytes=40", "body-dropped source=c bytes=30"]
+    assert (len(a.data), len(d.data)) == (50, 25)
+
+
+def test_an_unfinished_body_is_dropped_only_when_that_lets_the_newcomer_in() -> None:
+    """Complete bodies hold 90 of 100 bytes and an unfinished one 5. A 20-byte piece cannot fit even without the
+    unfinished body, so it is refused and nothing is dropped; a 10-byte piece fits once that body goes, so it goes."""
+    lines: list[str] = []
+    room = server._BodyRoom(100, lines.append)
+    first, second, unfinished, late = (server._Upload(source) for source in "abcd")
+    room.take(first, b"x" * 50)
+    room.arrived(first)
+    room.take(second, b"x" * 40)
+    room.arrived(second)
+    room.take(unfinished, b"x" * 5)
+    with pytest.raises(web.HTTPServiceUnavailable):
+        room.take(late, b"x" * 20)
+    assert not unfinished.dropped and len(unfinished.data) == 5
+    assert lines == ["bodies-full source=d source_bytes=0 total_bytes=95 limit_bytes=100"]
+    room.take(late, b"x" * 10)
+    assert unfinished.dropped and not unfinished.data and len(late.data) == 10
+    assert lines[1:] == ["body-dropped source=c bytes=5"]
+    with pytest.raises(web.HTTPServiceUnavailable):
+        room.take(unfinished, b"x")
+    for upload in (first, second, unfinished, late):
+        room.end(upload)
+    assert room._total == 0 and not room._held and not room._arriving
+
+
+def test_invariant_waiting_request_bodies_are_bounded_in_all_and_per_source(
+    tmp_path: Path,
+) -> None:
+    """Bodies wait in memory for a slot, so that memory has a limit: one source may hold half the room and all
+    sources together the whole of it. The request that would pass either limit gets 503 naming the limits, a
+    `bodies-full` line and its journal line; it never queues. The room comes back as requests end."""
+    big = b"x" * MIB
+
+    def error(reply: Reply) -> str:
+        message: str = json.loads(reply.body)["error"]
+        return message
+
+    async def scenario() -> None:
+        sources = ["a", "a", "a", "b", "c", "d", "a"]
+        script: list[Attribution | Exception] = [who(Level.BATCH, name) for name in sources]
+        async with rig(tmp_path, script, body_room_bytes=4 * MIB) as r:
+            fake = r.fakes[WORKSTATION]
+            fake.hold = True
+            r.spawn("POST", "/api/embed", big)
+            await fake.wait_for_requests(1)
+            r.spawn("POST", "/api/embed", big)
+            await r.wait_queued("batch", 1)
+            over_half = await r.send("POST", "/api/embed", big)
+            assert over_half.status == 503 and f"{2 * MIB} for one caller" in error(over_half)
+            r.spawn("POST", "/api/embed", big)
+            await r.wait_queued("batch", 2)
+            r.spawn("POST", "/api/embed", big)
+            await r.wait_queued("batch", 3)
+            over_all = await r.send("POST", "/api/embed", b"x")
+            assert over_all.status == 503 and f"the limit is {4 * MIB} in all" in error(over_all)
+            assert [line for line in r.lines if line.startswith("bodies-full")] == [
+                f"bodies-full source=a source_bytes={2 * MIB} total_bytes={2 * MIB} limit_bytes={4 * MIB}",
+                f"bodies-full source=d source_bytes=0 total_bytes={4 * MIB} limit_bytes={4 * MIB}",
+            ]
+            assert len(fake.requests) == 1
+            fake.release.set()
             await r.wait_idle()
-            assert sorted(seen) == ["A", "B"]
+            assert (await r.send("POST", "/api/embed", big + big)).status == 200
+            await r.wait_journal(7)
+            assert sorted(e["status"] for e in r.journal()) == ["200"] * 5 + ["503"] * 2
 
     run(scenario())
 
@@ -1663,24 +1958,143 @@ def test_f2_an_oversize_declared_body_is_refused_before_a_slot(tmp_path: Path) -
     run(scenario())
 
 
-def test_f2_a_slow_upload_cannot_hold_a_slot_past_the_read_timeout(tmp_path: Path) -> None:
-    """A client that takes a slot then stalls mid-upload has the slot freed at the read timeout, so a slow
-    uploader cannot tie up a host slot. The stalled request is journalled 408 and the slot returns to idle even
-    though the client sends no more of its body (the body read, not the relay, is what the timeout bounds)."""
+# --- a client that stops reading its answer (D-065) ------------------------------------------------------------
+
+
+def test_invariant_a_client_that_stops_reading_its_answer_loses_the_slot(tmp_path: Path) -> None:
+    """A caller asks for a 32 MiB answer and never reads it. Once it has taken no byte for the stall limit the
+    gateway ends the request (`client-stall`) and the slot goes to the request waiting behind it (D-065; before it
+    the slot was held for as long as the caller kept its connection open)."""
 
     async def scenario() -> None:
-        async with rig(tmp_path, [who(Level.REINS)], request_read_s=0.2) as r:
-            host, port = r.url.removeprefix("http://").split(":")
-            _, writer = await asyncio.open_connection(host, int(port))
-            writer.write(
-                b"POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1\r\n"
-                b"Content-Type: application/json\r\nContent-Length: 65536\r\n\r\n"
-                b'{"model": "m"'
-            )
-            await writer.drain()
-            await r.wait_journal(1)
-            assert r.journal()[0]["status"] == "408"
+        async with rig(tmp_path, [who(Level.REINS), who(Level.CODING)], client_stall_s=0.3) as r:
+            fake = r.fakes[WORKSTATION]
+            fake.chunks, fake.pad, fake.delay_s = 64, MIB // 2, 0.0
+            _, writer = await raw_post(r, json.dumps(CHAT).encode())
+            await fake.wait_for_requests(1)
+            waiting = r.spawn("POST", "/api/chat", {**CHAT, "stream": False})
+            assert (await asyncio.wait_for(waiting, 10)).status == 200
+            assert [(e["level"], e["status"]) for e in r.journal()] == [
+                ("reins", "client-stall"),
+                ("coding", "200"),
+            ]
             await r.wait_idle()
+            writer.close()
+
+    run(scenario())
+
+
+class ShrinkingBuffer:
+    """A transport whose send buffer reads as the next scripted size at each look; the last size repeats."""
+
+    def __init__(self, sizes: list[int]) -> None:
+        self.sizes = sizes
+        self.looks = 0
+
+    def get_write_buffer_size(self) -> int:
+        self.looks += 1
+        return self.sizes[min(self.looks, len(self.sizes)) - 1]
+
+
+class StalledClient:
+    """A client connection whose send buffer never shrinks; it records what the gateway does to the connection."""
+
+    def __init__(self) -> None:
+        self.options: list[tuple[int, int, int]] = []
+        self.aborted = False
+
+    def get_extra_info(self, _name: str) -> "StalledClient":
+        return self
+
+    def setsockopt(self, level: int, option: int, value: int) -> None:
+        self.options.append((level, option, value))
+
+    def get_write_buffer_size(self) -> int:
+        return 500
+
+    def abort(self) -> None:
+        self.aborted = True
+
+
+def test_a_client_that_stalls_on_the_end_of_a_short_answer_is_cut_too() -> None:
+    """A short answer can fit every write and wait only in `write_eof`; the stall limit covers that wait, and the
+    connection is aborted, since a plain close would wait for the client to take the rest."""
+
+    class Response:
+        async def prepare(self, _request: object) -> None: ...
+
+        async def write(self, _chunk: bytes) -> None: ...
+
+        async def write_eof(self) -> None:
+            await asyncio.Event().wait()
+
+    class Upstream:
+        content: "Upstream"
+
+        async def iter_any(self) -> AsyncIterator[bytes]:
+            yield b"short"
+
+    async def scenario() -> None:
+        client, upstream, journal = StalledClient(), Upstream(), server._Journal()
+        upstream.content = upstream
+        request = SimpleNamespace(transport=client)
+        async with asyncio.timeout(5):
+            await server._pump(request, upstream, Response(), journal, 0.02)  # type: ignore[arg-type]
+        assert journal.status == "client-stall" and client.aborted
+        assert client.options == [(socket.SOL_SOCKET, socket.SO_SNDBUF, server.CLIENT_SNDBUF_BYTES)]
+
+    run(scenario())
+
+
+def test_a_write_outlasting_many_stall_windows_is_kept_while_the_buffer_shrinks() -> None:
+    """The stall limit is about progress, not duration: a write that waits six windows is not cut as long as the
+    client's send buffer is smaller at the end of each window than at its start."""
+
+    async def scenario() -> None:
+        done = asyncio.Event()
+        buffer = ShrinkingBuffer([900, 800, 700, 600, 500, 400, 300, 200, 100])
+        write = asyncio.create_task(server._taken(done.wait(), buffer, 0.02))  # type: ignore[arg-type]
+        async with asyncio.timeout(5):
+            while buffer.looks < 7:
+                await asyncio.sleep(0.005)
+        assert not write.done()
+        done.set()
+        await write
+
+    run(scenario())
+
+
+@pytest.mark.parametrize(("sizes", "looks"), [([500, 500], 2), ([900, 400, 400], 3), ([5, 9], 2)])
+def test_a_write_is_cut_at_the_first_window_in_which_the_buffer_did_not_shrink(
+    sizes: list[int], looks: int
+) -> None:
+    async def scenario() -> None:
+        buffer = ShrinkingBuffer(sizes)
+        with pytest.raises(server._ClientStalled):
+            await server._taken(asyncio.Event().wait(), buffer, 0.02)  # type: ignore[arg-type]
+        assert buffer.looks == looks
+
+    run(scenario())
+
+
+def test_a_slow_reader_that_keeps_taking_bytes_is_never_cut(tmp_path: Path) -> None:
+    """Through real sockets: a reader far slower than its 48 MiB answer arrives, taking some in every window,
+    still holds its request after five windows and gets the whole answer."""
+
+    async def scenario() -> None:
+        async with rig(tmp_path, [who(Level.REINS)], client_stall_s=0.4) as r:
+            fake = r.fakes[WORKSTATION]
+            fake.chunks, fake.pad, fake.delay_s = 96, MIB // 2, 0.0
+            reader, writer = await raw_post(r, json.dumps(CHAT).encode(), limit=MIB)
+            taken = 0
+            for _ in range(40):
+                taken += len(await reader.read(256 * 1024))
+                await asyncio.sleep(0.05)
+            assert (await r.status())["hosts"][WORKSTATION]["in_flight"] == 1 and not r.journal()
+            rest = await asyncio.wait_for(reader.read(), 20)
+            assert taken + len(rest) > 48 * MIB and rest.endswith(b'{"done": true}\n\r\n0\r\n\r\n')
+            await r.wait_journal(1)
+            assert r.journal()[0]["status"] == "200"
             writer.close()
 
     run(scenario())

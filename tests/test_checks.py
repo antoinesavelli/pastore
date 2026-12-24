@@ -249,5 +249,17 @@ def test_unexpected_host_output_fails_closed_instead_of_raising() -> None:
     assert host_idle_reason(Env(meminfo="garbage\n").host) == "low-memory"
 
 
+def test_a_meminfo_that_cannot_be_read_is_low_memory_not_an_error() -> None:
+    env = Env()
+
+    def read_text(path: Path) -> str:
+        if path == MEMINFO:
+            raise PermissionError(path)
+        return env.host.read_text(path)
+
+    unreadable = Host(run=env.runner, read_text=read_text, http_status=env.host.http_status)
+    assert host_idle_reason(unreadable) == "low-memory"
+
+
 def test_run_argv_turns_a_missing_binary_into_exit_127(tmp_path: Path) -> None:
     assert run_argv([str(tmp_path / "missing")]).returncode == 127

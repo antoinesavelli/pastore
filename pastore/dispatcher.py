@@ -1,6 +1,6 @@
 """The fleet dispatcher: each tick heartbeats, honours stop and run-now requests, watches every running job, places the ready ones, and records any watched-workload disruption that overlaps an executor run (R35); a tick is bounded at 60 s (D-050 (6)).
 
-Depends on: policy (PolicyCache), manifest, state (State, rows, lock), checks (Host), hosts (read_host), placement (place), runner, run_end (Active, NoHandle, charge_crash, charge_failure, oom_killed, outage_reason, poll_run), tick_bound, contract (Started), spec, workload_watch.
+Depends on: policy (PolicyCache), manifest, state (State, rows, lock), checks (Host), hosts (read_host), placement (place), runner, run_end (Active, NoHandle, charge_crash, charge_failure, oom_killed, outage_reason, overdue, poll_run), tick_bound, contract (Started), spec, workload_watch.
 """
 
 import math
@@ -28,6 +28,7 @@ from pastore.run_end import (
     charge_failure,
     oom_killed,
     outage_reason,
+    overdue,
     poll_run,
 )
 from pastore.runner import RunDir, fresh_run_dir, prune_run_dirs, stop_leftovers
@@ -95,7 +96,7 @@ class Dispatcher(CriticalSections):
             self.state.update_run(replace(run, status="crashed", ended_at=iso(now)))
             job = self.state.get_job(run.ref, run.model)
             if job is not None:
-                self.state.upsert_job(charge_crash(job))
+                self._charge(now, charge_crash(job))
         for job in self.state.jobs_with_status("running"):
             if (job.ref, job.model) not in crashed:
                 self.state.upsert_job(replace(job, status="pending"))
@@ -200,14 +201,14 @@ class Dispatcher(CriticalSections):
     def _release(self, active: Active, now: datetime, code: int, reason: str) -> None:
         """D-052 (1): end a run an outage cut short as stopped; the first such end in a row charges nothing, a second charges an attempt as a second crash does."""
         self._end_run(active, now, "stopped", code, reason)
-        self._charge(active, now, charge_crash(self._job(active.spec, active.model)))
+        self._charge(now, charge_crash(self._job(active.spec, active.model)))
 
-    def _charge(self, active: Active, now: datetime, job: JobRow) -> None:
+    def _charge(self, now: datetime, job: JobRow) -> None:
         """Store the job a non-ok end left; one that reached MAX_ATTEMPTS is `failed` and logs the event."""
         self.state.upsert_job(job)
         if job.status == "failed":
-            detail = f"{active.model}: {job.attempts} attempts"
-            self.state.record_event(now, "failed", active.spec.ref, detail)
+            detail = f"{job.model}: {job.attempts} attempts"
+            self.state.record_event(now, "failed", job.ref, detail)
 
     def _finish(
         self, active: Active, now: datetime, code: int, timed_out: bool, oom: bool = False
@@ -218,7 +219,7 @@ class Dispatcher(CriticalSections):
             self._read(active, now, job, code)
             return
         self._end_run(active, now, "timeout" if timed_out else "failed", code, "oom" if oom else "")
-        self._charge(active, now, charge_failure(job))
+        self._charge(now, charge_failure(job))
 
     def _read(self, active: Active, now: datetime, job: JobRow, code: int) -> None:
         spec = active.spec
@@ -523,15 +524,20 @@ def serve(
             detail = f"dropped stale {dropped}" if dropped else ""
             state.record_event(clock(), "dispatcher-start", detail=detail)
             while _guarded_tick(dispatcher, state, clock, tick_bound_s):
-                _nap(dispatcher, sleep, tick_s)
+                _nap(dispatcher, sleep, tick_s, clock)
         finally:
             signal.signal(signal.SIGTERM, previous)
             signal.signal(signal.SIGALRM, previous_alarm)
     return 0
 
 
-def _nap(dispatcher: Dispatcher, sleep: Callable[[float], None], tick_s: float) -> None:
-    """Sleep one tick in 1 s steps, so a SIGTERM is acted on before a shutdown's SIGKILL."""
+def _nap(
+    dispatcher: Dispatcher,
+    sleep: Callable[[float], None],
+    tick_s: float,
+    clock: Callable[[], datetime],
+) -> None:
+    """Sleep one tick in 1 s steps, so a SIGTERM is acted on before a shutdown's SIGKILL and a run past its time limit within about 1 s (D-067)."""
     if dispatcher.terminated:
         # A tick after SIGTERM failed (a clean one would have ended the loop): retry once a second, never spin.
         sleep(1.0)
@@ -540,6 +546,8 @@ def _nap(dispatcher: Dispatcher, sleep: Callable[[float], None], tick_s: float) 
         if dispatcher.terminated:
             return
         sleep(1.0)
+        if any(overdue(active, clock()) for active in dispatcher.active.values()):
+            return
 
 
 def _guarded_tick(
