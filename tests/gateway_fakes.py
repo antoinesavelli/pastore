@@ -89,8 +89,8 @@ class FakeUpstream:
     """An Ollama-like server: NDJSON and SSE streams, JSON answers, a 503 mode, a cut mode, a hold mode.
 
     `compress` gzips JSON answers; `hold` makes an inference request wait on `release` before it answers and `stall`
-    does the same for every request; `pause_after=k` makes a stream wait on `release` after k chunks; `aborted` counts
-    streams whose reader went away.
+    does the same for every request; `pause_after=k` makes a stream wait on `release` after k chunks; `pad` adds that
+    many bytes to each stream chunk; `aborted` counts streams whose reader went away.
     """
 
     def __init__(
@@ -103,6 +103,7 @@ class FakeUpstream:
         self.hold = False
         self.stall = False
         self.compress = False
+        self.pad = 0
         self.pause_after: int | None = None
         self.release = asyncio.Event()
         self.requests: list[Recorded] = []
@@ -180,7 +181,10 @@ class FakeUpstream:
         return response
 
     def _chunk(self, index: int, sse: bool) -> bytes:
-        payload = json.dumps({"tag": self.tag, "token": f"t{index}"})
+        fields = {"tag": self.tag, "token": f"t{index}"} | (
+            {"pad": "x" * self.pad} if self.pad else {}
+        )
+        payload = json.dumps(fields)
         return f"data: {payload}\n\n".encode() if sse else f"{payload}\n".encode()
 
     @staticmethod

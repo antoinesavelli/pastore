@@ -8,7 +8,7 @@ front door (`pastore-gateway.service`, `:11434`) are user services on the workst
 (`pastore-executor-link.service`) reaches the second Ollama host. It is a single-user tool. The real `policy.yaml` is
 private and gitignored; `policy.example.yaml` is the placeholder the repo ships.
 
-**Tests.** About 1,650 tests (1,653 at the last full run), all against fakes: no test touches a real GPU, a real Ollama
+**Tests.** About 1,700 tests (1,720 on 2026-12-24), all against fakes: no test touches a real GPU, a real Ollama
 or real systemd. ruff, `ruff format --check` and `mypy --strict` are clean. v5 was built in units by AI coding agents,
 each unit checked by a separate fresh reviewer against the tests and checks; the owner decides what is listed.
 
@@ -40,5 +40,3 @@ each unit checked by a separate fresh reviewer against the tests and checks; the
   too is the owner's call. `readlink -e` checks that a resolved path exists on the host, not that it is the same
   file: a container's `/usr/local/bin/ollama` would pass; comparing device and inode would close it (D-058).
 - The contract test has no scenario that reaches the reader (D-060 was found on a live run).
-- `paramo/filing-text-label gemma4:26b` is `blocked` from run 20261222T185204-1 (`reader-failed`, fixed by D-060);
-  its labels are complete and pass the reader by hand. D-060 takes effect at the next dispatcher restart.

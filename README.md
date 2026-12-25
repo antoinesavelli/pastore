@@ -24,6 +24,15 @@ and keys; web fetch and search); every other route is served to any peer (infere
 the rest relayed to the workstation's Ollama), except its own `/pastore/status`, answered to loopback only. Which LAN
 peers can reach it is decided by the host firewall, outside this repo and not read by it.
 
+Three limits protect it from a careless or hostile caller (D-063 to D-065). A request must name the gateway by an IP
+address or `localhost`, or by a name listed under `gateway_names` in `policy.yaml`; any other `Host` gets 403 with a
+message that says what to add, which stops a web page from reaching it through a name of its own (DNS rebinding). An
+inference request's body is read before the request queues, within 60 s and 64 MiB, and the bodies held at once are
+limited to 256 MiB in all and half of that for one caller, a device or one local process (503 beyond; an unfinished
+upload gives way first), so a caller that has sent nothing holds no slot and waiting requests cannot exhaust memory. An
+answer whose caller stops taking it for 60 s is ended and its slot freed. `docs/DESIGN.md` "Known limits" says what
+these do not cover.
+
 ## Use
 
 Run from the repository root; dependencies are pinned in `pyproject.toml` and locked in `uv.lock`.
@@ -56,7 +65,7 @@ is `docs/STATUS.md`, and agent instructions are `AGENTS.md`.
 | `LICENSE` | MIT |
 | `.githooks/` | `pre-commit` refuses credentials and `.githooks/refuse` paths (state databases, the dispatcher lock, the private `policy.yaml`); `pre-push` runs gitleaks over the whole history and refuses unpublished commits that name a data disk of the machine (D-057) |
 | `.github/workflows/ci.yml` | `uv sync --locked`, ruff, ruff format, mypy, pytest on every push to `main` and every pull request |
-| `policy.example.yaml` | Placeholder policy and the human gate: hosts, the R21 source table, consumers, task+model pairs (`jobs:` holds the listed pairs), the optional `watch:` section of the foreign-workload watch. Copy it to `policy.yaml` (private, gitignored); the gateway unit reads that file too |
+| `policy.example.yaml` | Placeholder policy and the human gate: hosts, the R21 source table, consumers, task+model pairs (`jobs:` holds the listed pairs), the optional `watch:` section of the foreign-workload watch, the optional `gateway_names:` list of host names callers may use for the gateway. Copy it to `policy.yaml` (private, gitignored); the gateway unit reads that file too |
 | `pyproject.toml` · `uv.lock` | Package, pinned runtime (PyYAML, aiohttp) and dev tools, ruff / mypy / pytest config · locked dependencies |
 | `pastore/` | Package; one line per module below, the module split is in `docs/DESIGN.md` §7 |
 | `pastore/cli.py` · `__main__.py` | Entry point: every subcommand (`status` marks a listed pair whose evidence file's sha256 changed as `evidence-changed`; `ack-workload` clears reviewed watch overlaps); the only place the real clock and host are bound |
@@ -73,6 +82,6 @@ is `docs/STATUS.md`, and agent instructions are `AGENTS.md`.
 | `pastore/run_end.py` | A running job (`Active`, `NoHandle`), its poll (`poll_run`) and how its run ended: `oom_killed`, `outage_reason` with `gateway_outage` (a run cut by an outage is `stopped`, free the first time and charged from a second in a row, D-052 (1)), and the attempt charges (`charge_failure`, `charge_crash`, `MAX_ATTEMPTS`) |
 | `pastore/runner.py` · `contract.py` | Run dirs and `prune_run_dirs` (30-day retention; the dispatcher keeps each pair's latest and every run awaiting review, D-050 (7), D-052 (5)), env, `systemd-run --user` scope, stop, recovery · the three-scenario contract test |
 | `pastore/spec.py` · `fake_ollama.py` | Shared value types and closed lists · the fake Ollama `check --contract` and the tests run against (model sizes, `/api/ps`, `/api/show`) |
-| `pastore/gateway/` | The Ollama front door (R20-R24, R32): `attribution.py` (peer or `/proc` client to a source level), `queue.py` (per-host slots, level then FIFO, starvation), `server.py` (the aiohttp proxy with its 5 min upstream idle limit and the refusal of ten routes off this machine; `/pastore/status`, which reports `started_at`), `__main__.py` (`python -m pastore.gateway`; starts on the last good policy copy `~/.local/state/pastore/gateway-policy.yaml` when `policy.yaml` fails to load) |
+| `pastore/gateway/` | The Ollama front door (R20-R24, R32): `attribution.py` (peer or `/proc` client to a source level), `queue.py` (per-host slots, level then FIFO, starvation), `server.py` (the aiohttp proxy: the `Host` name check, the body read before the queue with its memory room, the 5 min upstream idle limit, the 60 s client stall limit and the refusal of ten routes off this machine; `/pastore/status`, which reports `started_at`), `__main__.py` (`python -m pastore.gateway`; starts on the last good policy copy `~/.local/state/pastore/gateway-policy.yaml` when `policy.yaml` fails to load) |
 | `deploy/` | Unit text to copy and edit, none installed by the repo: `pastore.service` (the dispatcher's user unit), `pastore-gateway.service` (the gateway), `pastore-executor-link.service` (the local forward to the second host, R26) · `measure_ttfb.py`, the gateway time-to-first-byte measurement · `measure_throughput.py` and `sample_executor.py`, the throughput and second-host health measurements |
 | `tests/` | Tests and test doubles (`tests/README.md`) |

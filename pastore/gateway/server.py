@@ -8,10 +8,14 @@ import ipaddress
 import json
 import posixpath
 import re
+import socket
 import sqlite3
-from collections.abc import AsyncIterator, Callable, Mapping
-from dataclasses import asdict, dataclass
+from collections import Counter
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
+from contextlib import suppress
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import Any
 
 import aiohttp
 from aiohttp import web
@@ -19,7 +23,7 @@ from yarl import URL
 
 from pastore.gateway.attribution import Address, Attribution, is_local
 from pastore.gateway.queue import STARVE_AFTER_S, HostQueue
-from pastore.policy import Policy
+from pastore.policy import Policy, gateway_name_ok
 from pastore.spec import WORKSTATION, Level
 from pastore.state import StateError, StatePaths, open_state
 
@@ -56,9 +60,14 @@ SKIP_AUTO_HEADERS = ("Accept", "Accept-Encoding", "Content-Type", "User-Agent")
 CONNECT_TIMEOUT_S = 3.0
 UPSTREAM_IDLE_S = 300.0
 MAX_BODY_BYTES = 64 * 1024 * 1024
+BODY_ROOM_BYTES = 4 * MAX_BODY_BYTES
 REQUEST_READ_S = 60.0
+CLIENT_STALL_S = 60.0
+CLIENT_SNDBUF_BYTES = 64 * 1024
 MODEL_PARSE_MAX_BYTES = 1024 * 1024
 CLIENT_CLOSED = 499
+DROPPED = "the gateway dropped this unfinished request body to make room for another request"
+HOST_HINT = "(to allow this name, add it to gateway_names in policy.yaml and restart the gateway)"
 STATUS_PATH = "/pastore/status"
 UNSAFE = re.compile(r"[^A-Za-z0-9._:/@+-]")
 SESSION = web.AppKey("session", aiohttp.ClientSession)
@@ -99,24 +108,22 @@ def on_this_machine(peer: str, local: str, proc: Path) -> bool:
 
 
 def _host_name(host_header: str) -> str:
-    """The host part of a Host header, lower-cased, without the port; an IPv6 literal keeps its brackets stripped."""
+    """The host part of a Host header, lower-cased, without the port or a trailing dot; an IPv6 literal loses its brackets."""
     host = host_header.strip().lower()
     if host.startswith("["):
-        return host[1 : host.index("]")] if "]" in host else host[1:]
-    return host.split(":", 1)[0]
+        literal, _, rest = host[1:].partition("]")
+        return literal if not rest or rest.startswith(":") else host
+    return host.split(":", 1)[0].rstrip(".")
 
 
-def host_is_local(host_header: str) -> bool:
-    """A Host header that names this machine: empty, localhost, or a loopback IP literal.
+def host_is_known(host_header: str, names: frozenset[str]) -> bool:
+    """A Host header a DNS-rebound browser cannot send: empty, `localhost`, an IP literal, or a name the policy lists.
 
-    DNS-rebinding guard: a browser a hostile page has rebound to a loopback address still sends the attacker's name
-    in Host, so a loopback peer whose Host is a foreign name is treated as off this machine for the refused routes.
+    A hostile page reaches a service on this machine or its network by pointing a name it controls at the address;
+    the browser still sends that name in Host. An IP literal and `localhost` are not names a page can point anywhere.
     """
     name = _host_name(host_header)
-    if name in ("", "localhost"):
-        return True
-    ip = _ip(name)
-    return ip is not None and ip.is_loopback
+    return name in ("", "localhost") or _ip(name) is not None or name in names
 
 
 def _token(value: str) -> str:
@@ -124,7 +131,7 @@ def _token(value: str) -> str:
     return UNSAFE.sub("_", value)[:100] or "-"
 
 
-def _model_of(body: bytes) -> str:
+def _model_of(body: bytes | bytearray) -> str:
     """The body's `model` as a journal token; `-` when it is absent, not a string, not JSON or too big to parse."""
     if len(body) > MODEL_PARSE_MAX_BYTES:
         return "-"
@@ -153,26 +160,147 @@ def _failure(exc: Exception) -> str:
     return "upstream-idle" if isinstance(exc, aiohttp.SocketTimeoutError) else "upstream-error"
 
 
+class _ClientStalled(Exception):
+    """The client's send buffer did not shrink for the stall limit."""
+
+
+async def _taken(
+    sending: Coroutine[Any, Any, None], transport: asyncio.Transport, stall_s: float
+) -> None:
+    """Await one write to the client; `_ClientStalled` when its send buffer has not shrunk over a whole `stall_s`.
+
+    A write waits only while the buffer is full, and the buffer empties as the client reads, so a reader that keeps
+    taking bytes is not cut. The kernel reports that in steps of up to about the socket's send buffer, which is why
+    `_pump` keeps that buffer small: a reader must take about one such step per `stall_s` to count as reading. The
+    write starts eagerly: one that does not wait costs no trip through the event loop.
+    """
+    write = asyncio.Task(sending, loop=asyncio.get_running_loop(), eager_start=True)
+    try:
+        left = transport.get_write_buffer_size()
+        while not write.done():
+            await asyncio.wait({write}, timeout=stall_s)
+            size = transport.get_write_buffer_size()
+            if not write.done() and size >= left:
+                raise _ClientStalled
+            left = size
+        write.result()
+    finally:
+        write.cancel()
+
+
 async def _pump(
     request: web.Request,
     upstream: aiohttp.ClientResponse,
     response: web.StreamResponse,
     journal: _Journal,
+    stall_s: float,
 ) -> None:
     """Send the headers, then copy the upstream body to the client as it arrives; record how it ended."""
+    transport = request.transport
+    if transport is None:
+        journal.status = "hangup"
+        return
+    sock = transport.get_extra_info("socket")
+    if sock is not None:
+        with suppress(OSError):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, CLIENT_SNDBUF_BYTES)
     try:
         await response.prepare(request)
         async for chunk in upstream.content.iter_any():
-            await response.write(chunk)
-        await response.write_eof()
+            await _taken(response.write(chunk), transport, stall_s)
+        await _taken(response.write_eof(), transport, stall_s)
     except ConnectionResetError:
         journal.status = "hangup"
+    except _ClientStalled:
+        journal.status = "client-stall"
+        transport.abort()
     except (aiohttp.ClientError, TimeoutError) as exc:
         journal.status = _failure(exc)
-        if request.transport is not None:
-            request.transport.close()
+        transport.close()
     else:
         journal.status = str(response.status)
+
+
+@dataclass(eq=False)
+class _Upload:
+    """One gated request's body for as long as the gateway holds it; `limit` is its read limit while it arrives."""
+
+    source: str
+    data: bytearray = field(default_factory=bytearray)
+    limit: asyncio.Timeout | None = None
+    dropped: bool = False
+
+
+class _BodyRoom:
+    """The memory the bodies of gated requests may hold at once: `limit` bytes in all, half of it for one source.
+
+    A body still arriving gives way when the room is full: the one fed least recently is dropped (503) for the
+    request that needs the space, so callers that send part of a body and stall cannot keep the room from others.
+    """
+
+    def __init__(self, limit: int, log: Callable[[str], None]) -> None:
+        self._limit = limit
+        self._log = log
+        self._total = 0
+        self._held: Counter[str] = Counter()
+        self._arriving: dict[_Upload, None] = {}
+
+    def take(self, upload: _Upload, chunk: bytes) -> None:
+        """Add `chunk` to the upload; 503 when it was dropped, its source is at its half, or room cannot be made."""
+        size = len(chunk)
+        if upload.dropped:
+            raise self.refusal(DROPPED)
+        if self._held[upload.source] + size > self._limit // 2:
+            raise self._full(upload.source)
+        if self._total + size > self._limit:
+            others = [other for other in self._arriving if other is not upload]
+            if self._total + size - sum(len(other.data) for other in others) > self._limit:
+                raise self._full(upload.source)
+            for victim in others:
+                if self._total + size <= self._limit:
+                    break
+                self._log(f"body-dropped source={victim.source} bytes={len(victim.data)}")
+                self.end(victim)
+                victim.dropped = True
+                if victim.limit is not None and not victim.limit.expired():
+                    victim.limit.reschedule(asyncio.get_running_loop().time())
+        self._arriving.pop(upload, None)
+        self._arriving[upload] = None
+        upload.data += chunk
+        self._total += size
+        self._held[upload.source] += size
+
+    def arrived(self, upload: _Upload) -> None:
+        """The body is complete: from here it is kept until its request ends."""
+        self._arriving.pop(upload, None)
+
+    def end(self, upload: _Upload) -> None:
+        """Give back what the upload holds; safe to call again."""
+        self._arriving.pop(upload, None)
+        self._total -= len(upload.data)
+        self._held[upload.source] -= len(upload.data)
+        if not self._held[upload.source]:
+            del self._held[upload.source]
+        upload.data.clear()
+
+    def _full(self, source: str) -> web.HTTPServiceUnavailable:
+        self._log(
+            f"bodies-full source={source} source_bytes={self._held[source]}"
+            f" total_bytes={self._total} limit_bytes={self._limit}"
+        )
+        return self.refusal(
+            f"the gateway already holds {self._total} bytes of request bodies"
+            f" ({self._held[source]} from this caller); the limit is {self._limit} in all"
+            f" and {self._limit // 2} for one caller"
+        )
+
+    @staticmethod
+    def refusal(reason: str) -> web.HTTPServiceUnavailable:
+        """503 with a JSON error that tells the caller to try again."""
+        error = f"{reason}. Retry when earlier requests have ended"
+        return web.HTTPServiceUnavailable(
+            text=json.dumps({"error": error}), content_type="application/json"
+        )
 
 
 class _Gateway:
@@ -188,9 +316,12 @@ class _Gateway:
         starve_after_s: float,
         started_at: str,
         proc: Path,
-        request_read_s: float = REQUEST_READ_S,
+        request_read_s: float,
+        client_stall_s: float,
+        body_room_bytes: int,
     ) -> None:
         self._policy = policy
+        self._names = frozenset(policy.gateway_names)
         self._started_at = started_at
         self._proc = proc
         self._attribute = attribute
@@ -198,6 +329,8 @@ class _Gateway:
         self._clock = clock
         self._log = log
         self._read_timeout_s = request_read_s
+        self._stall_s = client_stall_s
+        self._room = _BodyRoom(body_room_bytes, log)
         self._queues = {
             name: HostQueue(
                 name,
@@ -220,12 +353,14 @@ class _Gateway:
         if not request.raw_path.startswith("/"):
             raise web.HTTPBadRequest()
         path = request.path
+        if (refusal := self._refuse_unknown_host(request, path)) is not None:
+            return refusal
         if path == "/pastore" or path.startswith("/pastore/"):
             return self._pastore(request)
-        if request.method == "POST" and (path in GATED_PATHS or path.startswith(GATED_PREFIX)):
-            return await self._gated(request)
         if (refusal := await self._refuse_off_machine(request, path)) is not None:
             return refusal
+        if request.method == "POST" and (path in GATED_PATHS or path.startswith(GATED_PREFIX)):
+            return await self._gated(request)
         data = request.content if request.can_read_body else None
         return await self._relay(request, self._policy.hosts[WORKSTATION].url, data, _Journal())
 
@@ -237,6 +372,26 @@ class _Gateway:
             raise web.HTTPForbidden()
         hosts = {name: asdict(queue.snapshot()) for name, queue in self._queues.items()}
         return web.json_response({"hosts": hosts, "started_at": self._started_at})
+
+    def _refuse_unknown_host(self, request: web.Request, path: str) -> web.Response | None:
+        """403 for any request whose Host header is a name this gateway does not go by (`host_is_known`); else None."""
+        header = request.headers.get("Host", "")
+        if host_is_known(header, self._names):
+            return None
+        try:
+            peer = _endpoints(request)[0][0]
+        except ConnectionResetError:
+            peer = ""
+        name = _token(_host_name(header))
+        listable = name == _host_name(header) and gateway_name_ok(name)
+        self._log(
+            f"refused host={name} peer={_token(peer)} route={_token(path)}"
+            + (f" {HOST_HINT}" if listable else "")
+        )
+        error = f"this gateway does not go by the host name {name}: call it by IP address or as localhost"
+        if listable:
+            error += f", or add {name} to gateway_names in policy.yaml and restart pastore-gateway"
+        return web.json_response({"error": error}, status=403)
 
     async def _refuse_off_machine(self, request: web.Request, path: str) -> web.Response | None:
         """403 for a model-changing, account or web-fetching route from a peer that is not on this machine (D-050 (9c), D-052 (4)); None for anything else.
@@ -257,7 +412,7 @@ class _Gateway:
         on_machine = await asyncio.get_running_loop().run_in_executor(
             None, on_this_machine, peer, local, self._proc
         )
-        if on_machine and (not is_loopback(peer) or host_is_local(request.headers.get("Host", ""))):
+        if on_machine:
             return None
         self._log(f"refused route={_token(path)} peer={_token(peer)}")
         error = "this route is refused from off this machine"
@@ -276,16 +431,20 @@ class _Gateway:
             journal.level, journal.source = who.level.name.lower(), _token(who.source)
             journal.host = await loop.run_in_executor(None, self._host_for, who)
             queue = self._queues[journal.host]
-            grant = await queue.acquire(who.level, journal.source)
-            journal.granted = self._clock()
+            upload = _Upload(journal.source)
             try:
-                body = await self._read_body(request)
-                journal.model = await loop.run_in_executor(None, _model_of, body)
-                return await self._relay(
-                    request, self._policy.hosts[journal.host].url, body, journal
-                )
+                await self._read_body(request, upload)
+                journal.model = await loop.run_in_executor(None, _model_of, upload.data)
+                grant = await queue.acquire(who.level, journal.source)
+                journal.granted = self._clock()
+                try:
+                    return await self._relay(
+                        request, self._policy.hosts[journal.host].url, upload.data, journal
+                    )
+                finally:
+                    queue.release(grant)
             finally:
-                queue.release(grant)
+                self._room.end(upload)
         except asyncio.CancelledError:
             journal.status = "hangup"
             raise
@@ -298,17 +457,27 @@ class _Gateway:
         finally:
             self._write_journal(journal, started)
 
-    async def _read_body(self, request: web.Request) -> bytes:
-        """Read the body once a slot is held, bounded so a slow client cannot keep the slot it was granted.
+    async def _read_body(self, request: web.Request, upload: _Upload) -> None:
+        """Read the whole request body into the upload before the request may queue, so no slot waits on an upload.
 
-        The body is read after the queue slot is acquired, so a request waiting in the queue buffers nothing; a
-        stalled upload becomes a 408 that frees the slot instead of holding it open.
+        Each piece is counted against the body room as it arrives, so waiting bodies are bounded and a caller that
+        announces a body without sending it holds neither room nor slot; it gets 408 at the read limit, 413 past
+        the size cap, 503 when the room is full or the room dropped it.
         """
         try:
-            async with asyncio.timeout(self._read_timeout_s):
-                return await request.read()
+            async with asyncio.timeout(self._read_timeout_s) as upload.limit:
+                async for chunk in request.content.iter_any():
+                    if len(upload.data) + len(chunk) > MAX_BODY_BYTES:
+                        raise web.HTTPRequestEntityTooLarge(
+                            MAX_BODY_BYTES, len(upload.data) + len(chunk)
+                        )
+                    self._room.take(upload, chunk)
         except TimeoutError as exc:
-            raise web.HTTPRequestTimeout(text="the request body stalled") from exc
+            if not upload.dropped:
+                raise web.HTTPRequestTimeout(text="the request body stalled") from exc
+        if upload.dropped:
+            raise _BodyRoom.refusal(DROPPED)
+        self._room.arrived(upload)
 
     def _write_journal(self, journal: _Journal, started: float) -> None:
         now = self._clock()
@@ -337,7 +506,7 @@ class _Gateway:
         self,
         request: web.Request,
         base_url: str,
-        data: bytes | aiohttp.StreamReader | None,
+        data: bytes | bytearray | aiohttp.StreamReader | None,
         journal: _Journal,
     ) -> web.StreamResponse:
         """Forward the request to the host and stream its answer back; 502 if it cannot be reached."""
@@ -362,7 +531,7 @@ class _Gateway:
                 reason=upstream.reason,
                 headers=_passed(upstream.headers, DROP_RESPONSE),
             )
-            await _pump(request, upstream, response, journal)
+            await _pump(request, upstream, response, journal, self._stall_s)
         return response
 
 
@@ -392,18 +561,32 @@ def make_app(
     starve_after_s: float = STARVE_AFTER_S,
     upstream_idle_s: float = UPSTREAM_IDLE_S,
     request_read_s: float = REQUEST_READ_S,
+    client_stall_s: float = CLIENT_STALL_S,
+    body_room_bytes: int = BODY_ROOM_BYTES,
     proc: Path = Path("/proc"),
 ) -> web.Application:
     """Build the gateway application; the caller runs it with `handler_cancellation=True`.
 
     `started_at` is the gateway's start as UTC ISO-8601; `/pastore/status` reports it, so the dispatcher can tell a
     run that a gateway restart cut short (D-050 (4)). A relayed reply that gets no bytes from the upstream for
-    `upstream_idle_s` is ended. `proc` is where the refused routes' peer check reads the host's own addresses.
+    `upstream_idle_s` is ended, and so is one whose client stops taking it for `client_stall_s`. A gated request's
+    body must arrive within `request_read_s`, and all such bodies together hold at most `body_room_bytes`. `proc`
+    is where the refused routes' peer check reads the host's own addresses.
     """
     gateway = _Gateway(
-        policy, attribute, state_paths, clock, log, starve_after_s, started_at, proc, request_read_s
+        policy,
+        attribute,
+        state_paths,
+        clock,
+        log,
+        starve_after_s,
+        started_at,
+        proc,
+        request_read_s,
+        client_stall_s,
+        body_room_bytes,
     )
-    app = web.Application(client_max_size=MAX_BODY_BYTES, handler_args={"auto_decompress": False})
+    app = web.Application(handler_args={"auto_decompress": False})
     app[UPSTREAM_IDLE] = upstream_idle_s
     app.cleanup_ctx.append(_upstream_session)
     app.router.add_route("*", "/{tail:.*}", gateway.handle)

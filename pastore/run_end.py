@@ -40,10 +40,15 @@ class NoHandle:
         return 127
 
 
+def overdue(active: Active, now: datetime) -> bool:
+    """True once the run is past its task's time limit."""
+    return now - active.started_at > timedelta(seconds=active.spec.timeout_s)
+
+
 def poll_run(active: Active, now: datetime, run: Runner) -> tuple[int, bool] | None:
     """The exit code and whether the run timed out (its scope is stopped then), or None while it goes on."""
     code = active.handle.poll()
-    timed_out = code is None and now - active.started_at > timedelta(seconds=active.spec.timeout_s)
+    timed_out = code is None and overdue(active, now)
     if timed_out:
         code = active.handle.stop(run)
     return None if code is None else (code, timed_out)

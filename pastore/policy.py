@@ -31,13 +31,14 @@ from pastore.spec import (
 
 VERSION = 2
 KEYS = frozenset({"version", "hosts", "sources", "consumers", "jobs"})
-OPTIONAL_KEYS = frozenset({"watch"})
+OPTIONAL_KEYS = frozenset({"watch", "gateway_names"})
 RULE_KEYS = frozenset({"level", "exclude", *SOURCE_KINDS})
 MANIFEST_NAME = "gpu-tasks.yaml"
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
 URL = re.compile(r"http://(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+):0*([0-9]{1,5})/?")
 LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 NUMERIC = re.compile(r"[0-9.]+")
+NAME_LABEL = re.compile(r"[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?")
 LEVELS = {level.name.lower(): level for level in Level}
 MAX_COMM = 15
 MERGE_TAG = "tag:yaml.org,2002:merge"
@@ -59,13 +60,14 @@ class PolicyError(Exception):
 
 @dataclass(frozen=True)
 class Policy:
-    """A validated policy: hosts, source-level rules, consumer manifests, ordered task+model pairs, the optional watch."""
+    """A validated policy: hosts, source-level rules, consumer manifests, ordered task+model pairs, the optional watch and gateway names."""
 
     hosts: Mapping[str, Host]
     sources: tuple[SourceRule, ...]
     consumers: Mapping[str, Path]
     jobs: tuple[Pair, ...]
     watch: WatchConfig | None = None
+    gateway_names: tuple[str, ...] = ()
 
 
 def _positive_number(value: object) -> float:
@@ -307,6 +309,32 @@ def _parse_jobs(
     return tuple(pairs)
 
 
+def gateway_name_ok(name: str) -> bool:
+    """True for a bare host name `gateway_names` may list: dot-separated labels, underscores allowed, not an IP."""
+    return (
+        len(name) <= 253
+        and not NUMERIC.fullmatch(name)
+        and all(NAME_LABEL.fullmatch(label) for label in name.split("."))
+    )
+
+
+def _parse_gateway_names(raw: object, problems: list[str]) -> tuple[str, ...]:
+    """The extra host names callers may use for the gateway, lower-cased; a scheme, port, path or IP is a problem."""
+    if not isinstance(raw, list):
+        problems.append("gateway_names must be a list of host names")
+        return ()
+    names: list[str] = []
+    for value in raw:
+        if isinstance(value, str) and gateway_name_ok(value):
+            names.append(value.lower())
+        else:
+            problems.append(
+                f"gateway_names: {value!r} must be a bare host name such as 'workstation' (no scheme, port or path;"
+                " IP addresses and localhost are always accepted)"
+            )
+    return tuple(names)
+
+
 class _UniqueKeyLoader(yaml.SafeLoader):
     """SafeLoader that refuses aliases (a few hundred bytes of nested ones expand to gigabytes), merge keys and a mapping key written twice (PyYAML keeps the last)."""
 
@@ -355,9 +383,10 @@ def _parse(text: str) -> Policy:
     consumers = _parse_consumers(data.get("consumers"), problems)
     jobs = _parse_jobs(data.get("jobs"), consumers, problems)
     watch = parse_watch(data["watch"], problems) if "watch" in data else None
+    names = _parse_gateway_names(data["gateway_names"], problems) if "gateway_names" in data else ()
     if problems:
         raise PolicyError("; ".join(problems))
-    return Policy(hosts, sources, consumers, jobs, watch)
+    return Policy(hosts, sources, consumers, jobs, watch, names)
 
 
 def load_policy(path: Path) -> Policy:
@@ -451,6 +480,8 @@ def render_policy(policy: Policy) -> str:
         lines += ["jobs:", *(_pair_line(p) for p in policy.jobs)]
     else:
         lines.append("jobs: []")
+    if policy.gateway_names:
+        lines.append(f"gateway_names: {_strings(policy.gateway_names)}")
     if policy.watch is not None:
         lines += render_watch(policy.watch)
     return "\n".join(lines) + "\n"
