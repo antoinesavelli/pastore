@@ -20,6 +20,8 @@ consumers:
   example: "/srv/projects/example/gpu-tasks.yaml"
 jobs:
   - {task: "example/index", model: "nomic-embed-text", evidence: "/srv/projects/example/evidence.json", sha256: "0000000000000000000000000000000000000000000000000000000000000000"}
+# Optional: bare host names callers may use for the gateway in their URL. A request whose Host header is a name not listed here gets 403 (the guard against DNS rebinding); IP addresses and `localhost` always pass. The gateway reads this at its start.
+# gateway_names: ["workstation", "host.docker.internal"]
 # Optional: watch a foreign workload. The log lines of its units in this machine's journal are read each tick and compared with the runs on the executor; an overlap is recorded and alerted, never acted on. Leave the section out to switch the watch off.
 watch:
   status: health                  # the signal whose latest sample in the status window sets armed / down

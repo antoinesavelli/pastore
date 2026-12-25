@@ -110,7 +110,7 @@ def test_scope_argv_is_user_scope_in_heavy_jobs_slice() -> None:
         "-p",
         "CPUWeight=20",
         "-p",
-        "RuntimeMaxSec=7200",
+        "RuntimeMaxSec=7320",
         "--",
         "python3",
         "x.py",

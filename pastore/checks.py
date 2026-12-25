@@ -161,6 +161,6 @@ def host_idle_reason(host: Host, ollama_url: str = OLLAMA_URL) -> str | None:
         return idle_reason("gpu-foreign", foreign)
     try:
         enough = mem_available_bytes(host) >= MIN_AVAILABLE_BYTES
-    except CheckError:
+    except (CheckError, OSError):
         enough = False
     return None if enough else idle_reason("low-memory")

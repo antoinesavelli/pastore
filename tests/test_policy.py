@@ -688,6 +688,42 @@ def test_policy_diff_shows_the_added_pair() -> None:
     assert len(added_lines) == 1 and "vault/index" in added_lines[0] and "--- " in diff
 
 
+# --- the optional gateway names ---------------------------------------------------------------
+
+
+def test_a_policy_without_gateway_names_loads_with_none_and_renders_none() -> None:
+    policy = parse_policy(GOOD)
+    assert policy.gateway_names == () and "gateway_names" not in render_policy(policy)
+
+
+def test_gateway_names_are_lower_cased_and_survive_the_render_round_trip() -> None:
+    data = {**GOOD_DATA, "gateway_names": ["Workstation", "host.docker.internal", "my_box"]}
+    policy = parse_policy(yaml.safe_dump(data, sort_keys=False))
+    assert policy.gateway_names == ("workstation", "host.docker.internal", "my_box")
+    text = render_policy(policy)
+    assert 'gateway_names: ["workstation", "host.docker.internal", "my_box"]\n' in text
+    assert parse_policy(text) == policy and render_policy(parse_policy(text)) == text
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "workstation",
+        ["http://workstation"],
+        ["workstation:11434"],
+        ["192.0.2.167"],
+        ["a/b"],
+        ["a b"],
+        [""],
+        ["workstation."],
+        [5],
+    ],
+)
+def test_gateway_names_must_be_a_list_of_bare_host_names(bad: object) -> None:
+    with pytest.raises(PolicyError, match="gateway_names"):
+        parse_policy(yaml.safe_dump({**GOOD_DATA, "gateway_names": bad}, sort_keys=False))
+
+
 # --- the optional watch section ---------------------------------------------------------------
 
 

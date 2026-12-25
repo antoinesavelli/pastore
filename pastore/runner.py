@@ -17,6 +17,7 @@ from pastore.spec import BASE_ENV_KEYS, RUN_DIR_ENV, TaskSpec
 _SCOPE_NAME = re.compile(r"^pastore-.+\.scope$")
 _RUN_STAMP = re.compile(r"^(\d{8}T\d{6})-")
 RUN_DIR_MAX_AGE = timedelta(days=30)
+SCOPE_MARGIN_S = 120
 Runner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
 
 
@@ -101,7 +102,7 @@ def job_env(
 
 
 def scope_argv(run_id: str, argv: Sequence[str], timeout_s: int) -> list[str]:
-    """Wrap argv in a transient user scope inside heavy-jobs.slice; systemd kills it at timeout_s even if pastore dies."""
+    """Wrap argv in a transient user scope inside heavy-jobs.slice; the dispatcher stops it at timeout_s, and systemd does SCOPE_MARGIN_S later should pastore have died (D-067)."""
     return [
         "systemd-run",
         "--user",
@@ -112,7 +113,7 @@ def scope_argv(run_id: str, argv: Sequence[str], timeout_s: int) -> list[str]:
         "-p",
         "CPUWeight=20",
         "-p",
-        f"RuntimeMaxSec={timeout_s}",
+        f"RuntimeMaxSec={timeout_s + SCOPE_MARGIN_S}",
         "--",
         *argv,
     ]

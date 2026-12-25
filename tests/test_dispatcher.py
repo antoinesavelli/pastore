@@ -20,11 +20,11 @@ from subprocess import CompletedProcess
 import pytest
 
 from pastore.checks import MODULE_VERSION_FILE, Host
-from pastore.dispatcher import Deps, Dispatcher, _guarded_tick, serve
+from pastore.dispatcher import TICK_S, Deps, Dispatcher, _guarded_tick, _nap, serve
 from pastore.fake_ollama import FakeOllama
 from pastore.hosts import http_json
 from pastore.policy import PolicyCache, PolicyError
-from pastore.runner import RunDir, start_run
+from pastore.runner import SCOPE_MARGIN_S, RunDir, scope_argv, start_run
 from pastore.spec import (
     IDLE_REASONS,
     WORKSTATION,
@@ -43,6 +43,7 @@ from pastore.state import (
     default_paths,
     open_state,
 )
+from pastore.tick_bound import TICK_BOUND_S
 from tests.fakes import FakeClock, RecordingRunner
 
 T0 = datetime(2026, 10, 24, 2, 0, tzinfo=UTC)
@@ -359,6 +360,60 @@ def test_timeout_is_counted_and_stops_the_scope(tmp_path: Path) -> None:
     )  # the freed slot is refilled in the same tick
 
 
+class ScopedHandle(FakeHandle):
+    """A job that never ends by itself: it exits with `code` when told to stop, by the dispatcher or by systemd at the
+    RuntimeMaxSec its scope was given."""
+
+    def __init__(self, clock: FakeClock, timeout_s: int, code: int) -> None:
+        super().__init__([None])
+        [limit] = [a for a in scope_argv("r", [], timeout_s) if a.startswith("RuntimeMaxSec=")]
+        self.clock, self.code = clock, code
+        self.killed_at = clock() + timedelta(seconds=int(limit.partition("=")[2]))
+
+    def poll(self) -> int | None:
+        return self.code if self.clock() >= self.killed_at else None
+
+    def stop(self, run: object, wait_s: float = 30.0) -> int:
+        self.stopped = True
+        return self.code
+
+
+@pytest.mark.parametrize("code", [0, -15])
+@pytest.mark.parametrize("gap_s", [TICK_S, TICK_S + TICK_BOUND_S])
+def test_a_job_at_its_limit_is_a_timeout_not_whatever_systemd_made_it_exit_with(
+    tmp_path: Path, code: int, gap_s: float
+) -> None:
+    """The dispatcher looks every 30 s, or 90 s around a tick that ran to its bound. systemd must not end the job
+    before that look: a job that saves and exits 0 on the stop signal would then count as done."""
+    rig = Rig(tmp_path, [task(tmp_path, "a", timeout_s=60)], ["c/a"])
+    handle = ScopedHandle(rig.clock, 60, code)
+    rig.d.deps = replace(rig.deps, start=lambda *_a: handle)
+    rig.tick()
+    while not (ends := rig.events("run-end")):
+        rig.clock.advance(gap_s)
+        rig.tick()
+    assert handle.stopped and ends[0].detail.split()[1:] == ["timeout", str(code)]
+    assert rig.events("done") == [] and rig.run_in_calls == []
+
+
+def test_the_scope_margin_outlasts_a_nap_and_a_tick_at_its_bound() -> None:
+    assert SCOPE_MARGIN_S > TICK_S + TICK_BOUND_S
+
+
+def test_the_nap_ends_within_a_second_of_a_run_passing_its_limit(tmp_path: Path) -> None:
+    """Otherwise a job that runs over and then exits 0 before the next look would count as done. The nap still sleeps
+    1 s when a run is already over its limit, so a tick that keeps failing cannot spin."""
+    rig = Rig(tmp_path, [task(tmp_path, "a", timeout_s=40)], ["c/a"])
+    rig.next_codes = [None]
+    rig.tick()
+    naps: list[int] = []
+    for _ in range(3):
+        before = rig.clock()
+        _nap(rig.d, rig.clock.advance, TICK_S, rig.clock)
+        naps.append(int((rig.clock() - before).total_seconds()))
+    assert naps == [30, 11, 1]
+
+
 def test_crash_is_charged_only_on_the_second_consecutive_crash(tmp_path: Path) -> None:
     rig = Rig(tmp_path, [task(tmp_path, "a")], ["c/a"], host=host())
     rig.next_codes = [None]
@@ -369,6 +424,21 @@ def test_crash_is_charged_only_on_the_second_consecutive_crash(tmp_path: Path) -
         assert job is not None and job.status == "pending" and job.attempts == expected_attempts
         rig.d = Dispatcher(rig.deps, rig.state, PolicyCache(rig.policy, lambda _m: None))
         rig.tick()
+
+
+def test_a_crash_that_uses_the_last_attempt_logs_the_failed_event(tmp_path: Path) -> None:
+    """The first crash is free, so the fourth in a row is the third attempt; only that one ends the pair, and it is
+    logged as any other end that uses the last attempt is."""
+    rig = Rig(tmp_path, [task(tmp_path, "a")], ["c/a"], host=host())
+    rig.next_codes = [None]
+    rig.tick()
+    for crash in range(1, 5):
+        assert rig.events("failed") == []
+        rig.d.recover(rig.clock())
+        assert rig.job_status("a") == ("failed" if crash == 4 else "pending")
+        rig.d = Dispatcher(rig.deps, rig.state, PolicyCache(rig.policy, lambda _m: None))
+        rig.tick()
+    assert [(e.ref, e.detail) for e in rig.events("failed")] == [("c/a", f"{MODEL}: 3 attempts")]
 
 
 def test_crash_streak_resets_when_another_job_was_running(tmp_path: Path) -> None:
