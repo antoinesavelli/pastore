@@ -135,7 +135,7 @@ class KillRig:
             model,
             env,
             popen=self.popen,
-            wrap=lambda _run_id, argv, _timeout_s: list(argv),
+            wrap=lambda _run_id, argv, _timeout_s, _needs: list(argv),
         )
 
     def sigkill_and_tick(

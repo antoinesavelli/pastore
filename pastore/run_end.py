@@ -1,6 +1,6 @@
 """A running job (`Active`), its poll, the reads that explain how its run ended (the kernel log's OOM kill, R34; an outage of the gateway or the executor, D-050 (4), D-052 (1)) and the attempt charges (D-012, D-052 (1)).
 
-Depends on: contract (Started), hosts (HttpJson, PROBE_TIMEOUT_S, executor_reason), policy (Policy), runner (RunDir, Runner), spec (TaskSpec, WORKSTATION, idle_reason), state (JobRow).
+Depends on: contract (Started), hosts (HttpJson, PROBE_TIMEOUT_S, executor_reason), policy (Policy), runner (RunDir, Runner, scope_oom_killed), spec (TaskSpec, WORKSTATION, idle_reason), state (JobRow).
 """
 
 import urllib.error
@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from pastore.contract import Started
 from pastore.hosts import PROBE_TIMEOUT_S, HttpJson, executor_reason
 from pastore.policy import Policy
-from pastore.runner import RunDir, Runner
+from pastore.runner import RunDir, Runner, scope_oom_killed
 from pastore.spec import WORKSTATION, TaskSpec, idle_reason
 from pastore.state import JobRow
 
@@ -59,17 +59,7 @@ def oom_killed(run: Runner, active: Active) -> bool:
     """True when this boot's kernel log holds an OOM kill whose victim sat in the run's own scope."""
     if isinstance(active.handle, NoHandle):
         return False
-    since = int(active.started_at.timestamp())
-    result = run(["journalctl", "-k", "-o", "cat", "--no-pager", f"--since=@{since}"])
-    if result.returncode != 0:
-        return False
-    scope = f"/pastore-{active.run_id}.scope"
-    return any(
-        field.startswith("task_memcg=") and field.endswith(scope)
-        for line in result.stdout.splitlines()
-        if line.startswith("oom-kill:")
-        for field in line.split(",")
-    )
+    return scope_oom_killed(run, active.run_id, active.started_at)
 
 
 def gateway_outage(get: HttpJson, status_url: str, since: datetime) -> bool:

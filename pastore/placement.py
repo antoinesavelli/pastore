@@ -1,14 +1,12 @@
-"""Chooses the Ollama host for one run of a model from each host's models, loaded models and active runs (R25, D-041).
+"""Chooses the Ollama host for one run of a model from each host's models, loaded models and active runs (R25, D-041); says whether a CPU job fits a host's share for jobs (R36).
 
-Depends on: pastore.spec (Host, WORKSTATION); pure code, no I/O and no clock.
+Depends on: pastore.spec (GIB, Host, Needs, WORKSTATION, idle_reason); pure code, no I/O and no clock.
 """
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from pastore.spec import WORKSTATION, Host
-
-GIB = 1024**3
+from pastore.spec import GIB, WORKSTATION, Host, Needs, idle_reason
 
 
 @dataclass(frozen=True)
@@ -109,3 +107,19 @@ def place(model: str, loads: Sequence[HostLoad]) -> str | None:
     eligible = [load for load in loads if _eligible(model, load)]
     loaded = _loaded_host(model, eligible)
     return _first_fit(model, eligible) if loaded is None else loaded
+
+
+def cpu_wait(
+    host: Host, running: Sequence[Needs], needs: Needs, available: int, floor: int
+) -> str | None:
+    """Why a CPU job cannot start on the host now, or None when it can (R36).
+
+    `no-fit`: with the running CPU jobs it would pass the host's share for jobs. `low-memory`: reserving its memory
+    and theirs would leave under `floor` of the `available` bytes. A running job's memory is reserved in full, used
+    or not, so the part it already uses is counted twice: the safe side.
+    """
+    cpus = needs.cpus + sum(n.cpus for n in running)
+    mem = needs.mem_bytes + sum(n.mem_bytes for n in running)
+    if cpus > host.job_cpus or mem > host.job_mem_gib * GIB:
+        return idle_reason("no-fit")
+    return idle_reason("low-memory") if available - mem < floor else None

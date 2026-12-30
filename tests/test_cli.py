@@ -852,13 +852,22 @@ def test_usage_errors_exit_2(env: Env) -> None:
 
 
 @pytest.mark.parametrize("cmd", ["add", "remove", "rerun", "run-now"])
-def test_model_is_required_where_a_pair_is_named(env: Env, cmd: str) -> None:
+def test_a_model_job_named_without_its_model_is_refused(env: Env, cmd: str) -> None:
+    """Only a CPU job is named by its task alone (R36), so `--model` is no longer a usage error to omit."""
+    env.pass_contract()
+    env.write_policy(("torra/bench", MODEL))
     extra = ["--evidence", str(env.evidence)] if cmd == "add" else []
-    assert env.run(cmd, "torra/bench", *extra)[0] == 2
+    assert env.run(cmd, "torra/bench", *extra)[0] == 1
+    assert env.listed() == [("torra/bench", MODEL)]
 
 
-def test_add_requires_an_evidence_path(env: Env) -> None:
-    assert env.run("add", "torra/bench", "--model", MODEL)[0] == 2
+def test_add_requires_an_evidence_path_for_a_model_job(
+    env: Env, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env.pass_contract()
+    assert env.run("add", "torra/bench", "--model", MODEL, "--yes")[0] == 1
+    assert "--evidence is required" in capsys.readouterr().err
+    assert env.jobs() == ()
 
 
 def test_rerun_and_ack(env: Env, capsys: pytest.CaptureFixture[str]) -> None:

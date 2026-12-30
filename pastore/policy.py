@@ -49,6 +49,7 @@ NAME_LABEL = re.compile(r"[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?")
 LEVELS = {level.name.lower(): level for level in Level}
 MAX_COMM = 15
 MERGE_TAG = "tag:yaml.org,2002:merge"
+JOB_SHARE: dict[str, Callable[[object], Any]] = {"job_cpus": positive, "job_mem_gib": positive}
 HEADER = (
     "# The single human gate: only the task+model pairs listed under `jobs` ever run, in this order"
     " (first = highest priority).\n"
@@ -58,6 +59,8 @@ HEADER = (
     "# Each host's context is its Ollama's default context length in tokens;"
     " placement counts KV cache per slot at it (D-041).\n"
     "# Each host's vram_gib is the usable VRAM its Ollama reports, in GiB (D-050).\n"
+    "# A CPU job (a task with `needs`) is listed by its task alone. A host's job_cpus and job_mem_gib are what such"
+    " jobs may use there together (R36).\n"
 )
 
 
@@ -120,6 +123,8 @@ def _parse_host(name: object, body: object, problems: list[str]) -> Host | None:
         "parallel": positive,
         "context": positive,
     }
+    if isinstance(body, dict) and JOB_SHARE.keys() & body.keys():  # R36: optional, both or neither
+        shape |= JOB_SHARE
     fields = check_fields(f"host {name!r}", body, shape, problems)
     return None if fields is None else Host(name, **fields)
 
@@ -282,6 +287,9 @@ def _task(consumers: Mapping[str, Path]) -> Callable[[object], str]:
 def _parse_pair(
     where: str, raw: object, consumers: Mapping[str, Path], problems: list[str]
 ) -> Pair | None:
+    if isinstance(raw, dict) and raw.keys() == {"task"}:  # R36: a CPU job, listed by its task alone
+        only = check_fields(where, raw, {"task": _task(consumers)}, problems)
+        return None if only is None else Pair(only["task"])
     shape = {
         "task": _task(consumers),
         "model": matching(re.compile(r"\S+"), "a non-empty string without whitespace"),
@@ -447,6 +455,8 @@ def _host_line(host: Host) -> str:
         f"url: {quote(host.url)}, vram_gib: {_yaml_float(host.vram_gib)}, max_models: {host.max_models},"
         f" parallel: {host.parallel}, context: {host.context}"
     )
+    if host.job_cpus:
+        fields += f", job_cpus: {host.job_cpus}, job_mem_gib: {host.job_mem_gib}"
     return f"  {yaml_key(host.name)}: {{{fields}}}"
 
 
@@ -458,6 +468,8 @@ def _rule_line(rule: SourceRule) -> str:
 
 
 def _pair_line(pair: Pair) -> str:
+    if not pair.model:
+        return f"  - {{task: {quote(pair.task)}}}"
     fields = f"task: {quote(pair.task)}, model: {quote(pair.model)}, evidence: {quote(pair.evidence)}, sha256: {quote(pair.sha256)}"
     return f"  - {{{fields}}}"
 
@@ -485,12 +497,9 @@ def render_policy(policy: Policy) -> str:
 
 def with_job_added(policy: Policy, pair: Pair) -> Policy:
     """A copy of the policy with the pair appended; PolicyError if invalid, unknown consumer or listed."""
-    raw = {
-        "task": pair.task,
-        "model": pair.model,
-        "evidence": str(pair.evidence),
-        "sha256": pair.sha256,
-    }
+    raw = {"task": pair.task}
+    if pair != Pair(pair.task):
+        raw |= {"model": pair.model, "evidence": str(pair.evidence), "sha256": pair.sha256}
     problems: list[str] = []
     _parse_pair("new pair", raw, policy.consumers, problems)
     if any((p.task, p.model) == (pair.task, pair.model) for p in policy.jobs):

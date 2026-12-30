@@ -174,7 +174,7 @@ def test_two_models_of_one_task_are_two_pairs() -> None:
 def test_example_policy_loads_and_round_trips() -> None:
     policy = load_policy(EXAMPLE_POLICY)
     assert policy.hosts == {
-        "workstation": Host("workstation", "http://127.0.0.1:11435", 20.0, 1, 1, 32768),
+        "workstation": Host("workstation", "http://127.0.0.1:11435", 20.0, 1, 1, 32768, 4, 8),
         "second": Host("second", "http://127.0.0.1:11436", 10.0, 1, 1, 8192),
     }
     assert policy.sources == (

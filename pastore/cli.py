@@ -95,11 +95,11 @@ def _parser() -> argparse.ArgumentParser:
     for name in ("add", "remove", "rerun", "run-now"):
         cmd = sub.add_parser(name)
         cmd.add_argument("ref")
-        cmd.add_argument("--model", required=True)
+        cmd.add_argument("--model", default="", help="omit for a CPU job (a task with needs)")
         if name in ("add", "remove"):
             cmd.add_argument("--yes", action="store_true")
         if name == "add":
-            cmd.add_argument("--evidence", type=Path, required=True)
+            cmd.add_argument("--evidence", type=Path, help="required for a model job")
     check = sub.add_parser("check")
     check.add_argument("path", nargs="?", type=Path)
     check.add_argument("--contract", metavar="REF")
@@ -124,16 +124,23 @@ def _sha256_of(path: Path) -> str:
 
 def _evidence_changed(pair: Pair) -> bool:
     """True when the evidence is not a readable regular file or its sha256 is not the recorded one (D-050 (8))."""
+    if pair.evidence is None:  # a CPU job is listed without evidence (R36)
+        return False
     try:
         return not pair.evidence.is_file() or _sha256_of(pair.evidence) != pair.sha256
     except OSError:
         return True
 
 
+def _name(ref: str, model: str) -> str:
+    """A job as it is printed: the task and its model, or the task alone for a CPU job."""
+    return f"{ref} {model}" if model else ref
+
+
 def _pair_line(state: State, pair: Pair) -> str:
     """One status line for a listed pair: job status, attempts, last run and its host, starved and evidence-changed flags."""
     job, run = state.get_job(pair.task, pair.model), state.last_run(pair.task, pair.model)
-    line = f"{pair.task} {pair.model}: {job.status if job else 'unseen'}"
+    line = f"{_name(pair.task, pair.model)}: {job.status if job else 'unseen'}"
     line += f" attempts={job.attempts if job else 0}"
     line += f" last_run={run.status} host={run.host}" if run else " last_run=none"
     line += " starved" if job and job.starved_flagged else ""
@@ -143,11 +150,11 @@ def _pair_line(state: State, pair: Pair) -> str:
 def _run_lines(state: State) -> list[str]:
     """One line per run awaiting review, then one per running run with its host."""
     review = [
-        f"awaiting review: {r.run_id} ({r.ref} {r.model})"
+        f"awaiting review: {r.run_id} ({_name(r.ref, r.model)})"
         for r in state.runs_with_status("awaiting-review")
     ]
     running = [
-        f"running: {r.run_id} ({r.ref} {r.model} on {r.host})"
+        f"running: {r.run_id} ({_name(r.ref, r.model)} on {r.host})"
         for r in state.runs_with_status("running")
     ]
     return review + running
@@ -316,22 +323,33 @@ def _spec_for(policy: Policy, ref: str) -> TaskSpec:
     return tasks[task_id]
 
 
+def _new_pair(spec: TaskSpec, args: argparse.Namespace) -> Pair | str:
+    """The pair `add` would list, or why not: a CPU job takes its task alone, a model job a model of its manifest and an evidence file."""
+    if spec.needs is not None:
+        if args.model or args.evidence is not None:
+            return f"{args.ref}: a task with needs takes no --model and no --evidence"
+        return Pair(args.ref)
+    if args.model not in spec.models:
+        return f"{args.ref}: model {args.model!r} is not in its manifest models {list(spec.models)}"
+    if args.evidence is None:
+        return f"{args.ref}: --evidence is required"
+    evidence = Path(os.path.realpath(args.evidence))
+    if not evidence.is_file():
+        return f"{evidence}: evidence must be an existing regular file"
+    return Pair(args.ref, args.model, evidence, _sha256_of(evidence))
+
+
 def _add(ctx: Ctx, args: argparse.Namespace) -> int:
     policy = load_policy(ctx.policy_path)
     spec = _spec_for(policy, args.ref)
-    if args.model not in spec.models:
-        return _refuse(
-            f"{args.ref}: model {args.model!r} is not in its manifest models {list(spec.models)}"
-        )
-    evidence = Path(os.path.realpath(args.evidence))
-    if not evidence.is_file():
-        return _refuse(f"{evidence}: evidence must be an existing regular file")
+    pair = _new_pair(spec, args)
+    if isinstance(pair, str):
+        return _refuse(pair)
     if not _has_contract_pass(ctx, args.ref, spec.fingerprint):
         return _refuse(
             f"{args.ref}: no passing contract test for its current manifest entry; "
             f"run: pastore check --contract {args.ref}"
         )
-    pair = Pair(args.ref, args.model, evidence, _sha256_of(evidence))
     return _confirm_and_write(ctx, with_job_added(policy, pair), args.yes)
 
 
@@ -355,7 +373,7 @@ def _check(ctx: Ctx, args: argparse.Namespace) -> int:
 def _rerun(ctx: Ctx, args: argparse.Namespace) -> int:
     with closing(open_state(ctx.paths)) as state:
         state.rerun(args.ref, args.model)
-    _say(ctx, f"{args.ref} {args.model}: back to pending")
+    _say(ctx, f"{_name(args.ref, args.model)}: back to pending")
     return 0
 
 
@@ -391,12 +409,13 @@ def _contract(ctx: Ctx, ref: str) -> int:
             )
     except LockHeld:
         return _refuse("the dispatcher is running; stop it first (one job at a time)")
+    reached = "contacted" if spec.needs is None else "cut_while_running"
     for s in result.scenarios:
         verdict = "pass" if s.passed else "FAIL"
         _say(
             ctx,
             f"{verdict} {s.name}: exit={s.exit_code} timed_out={s.timed_out} "
-            f"result_left={s.result_left} contacted={s.contacted} run={s.run_id}",
+            f"result_left={s.result_left} {reached}={s.contacted} run={s.run_id}",
         )
     if not result.passed:
         return _refuse(f"{ref}: contract test failed; it cannot be listed")
@@ -449,8 +468,9 @@ def _start(ctx: Ctx, _args: argparse.Namespace) -> int:
 
 def _run_now(ctx: Ctx, args: argparse.Namespace) -> int:
     policy = load_policy(ctx.policy_path)
+    name = _name(args.ref, args.model)
     if not any((p.task, p.model) == (args.ref, args.model) for p in policy.jobs):
-        return _refuse(f"{args.ref} {args.model}: not listed in policy.yaml; only listed pairs run")
+        return _refuse(f"{name}: not listed in policy.yaml; only listed pairs run")
     if not _has_contract_pass(ctx, args.ref, _spec_for(policy, args.ref).fingerprint):
         return _refuse(f"{args.ref}: no contract pass for its current manifest entry")
     if not _dispatcher_up(ctx):
@@ -458,15 +478,10 @@ def _run_now(ctx: Ctx, args: argparse.Namespace) -> int:
     with closing(open_state(ctx.paths)) as state:
         job = state.get_job(args.ref, args.model)
         if job is not None and job.status != "pending":
-            return _refuse(
-                f"{args.ref} {args.model}: is {job.status}; "
-                f"run `pastore rerun {args.ref} --model {args.model}` first"
-            )
+            flag = f" --model {args.model}" if args.model else ""
+            return _refuse(f"{name}: is {job.status}; run `pastore rerun {args.ref}{flag}` first")
         state.request_run_now(args.ref, args.model)
-    _say(
-        ctx,
-        f"run-now queued for {args.ref} {args.model}; the dispatcher picks it up within one tick",
-    )
+    _say(ctx, f"run-now queued for {name}; the dispatcher picks it up within one tick")
     return 0
 
 

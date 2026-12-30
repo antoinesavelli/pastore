@@ -15,11 +15,18 @@ from subprocess import CompletedProcess
 from types import FrameType
 
 from pastore import workload_watch
-from pastore.checks import Host, host_idle_reason, stopped
+from pastore.checks import (
+    MIN_AVAILABLE_BYTES,
+    CheckError,
+    Host,
+    host_idle_reason,
+    mem_available_bytes,
+    stopped,
+)
 from pastore.contract import Started
 from pastore.hosts import HostState, HttpJson, read_host
 from pastore.manifest import ManifestError
-from pastore.placement import HostLoad, ModelFacts, kv_bytes_per_slot, place
+from pastore.placement import HostLoad, ModelFacts, cpu_wait, kv_bytes_per_slot, place
 from pastore.policy import Policy, PolicyCache
 from pastore.run_end import (
     Active,
@@ -35,12 +42,15 @@ from pastore.runner import RunDir, fresh_run_dir, prune_run_dirs, stop_leftovers
 from pastore.spec import (
     BASE_ENV_KEYS,
     RUN_DIR_ENV,
+    WORKSTATION,
+    Needs,
     RunReader,
     TaskSpec,
     WatchConfig,
     canonical_model,
     idle_reason,
 )
+from pastore.spec import Host as PolicyHost
 from pastore.state import DispatcherLock, JobRow, RunRow, State, StatePaths, open_state
 from pastore.tick_bound import (
     TICK_BOUND_S,
@@ -239,7 +249,8 @@ class Dispatcher(CriticalSections):
         failed = timed_out or code not in active.spec.ok_exit
         oom = failed and not timed_out and oom_killed(self.deps.host.run, active)
         lost = None
-        if failed and not oom:
+        # A CPU job uses neither the gateway nor the executor, so no outage explains its end (R36).
+        if failed and not oom and active.spec.needs is None:
             lost = outage_reason(
                 active, policy, self.deps.http_json, self.deps.ollama_url, self.deps.host.run
             )
@@ -333,9 +344,7 @@ class Dispatcher(CriticalSections):
         reason = self._gate(ready)
         placed = 0
         if reason is None:
-            states = self._read_hosts(policy, ready)
-            reason = _unplaced_reason(states)
-            placed = self._place_all(now, self._loads(states), ready, forced, reason)
+            placed, reason = self._place_ready(now, policy, ready, forced)
         elif forced is not None:
             self._refuse_run_now(now, forced[0].ref, forced[1], reason)
         if placed or self.active:
@@ -369,13 +378,63 @@ class Dispatcher(CriticalSections):
         """The idle reason that keeps every ready unit waiting, or None when placement may go on."""
         if stopped(self.deps.paths.stop_file):
             return idle_reason("stopped")
-        if not ready:
-            return idle_reason("no-ready-task")
-        return host_idle_reason(self.deps.host, self.deps.ollama_url)
+        return None if ready else idle_reason("no-ready-task")
+
+    def _place_ready(
+        self, now: datetime, policy: Policy, ready: list[Unit], forced: Unit | None
+    ) -> tuple[int, str]:
+        """Start the ready CPU jobs, then the model jobs, which alone wait on the GPU and Ollama checks (R36); the starts attempted and why a unit left waiting waits."""
+        cpu = [(unit, needs) for unit in ready if (needs := unit[0].needs) is not None]
+        models = [unit for unit in ready if unit[0].needs is None]
+        placed, reason = self._place_cpu(now, policy.hosts[WORKSTATION], cpu, forced)
+        if not models:
+            return placed, reason
+        held = host_idle_reason(self.deps.host, self.deps.ollama_url)
+        if held is None:
+            states = self._read_hosts(policy, models)
+            held = _unplaced_reason(states)
+            placed += self._place_all(now, self._loads(states), models, forced, held)
+        elif forced is not None and forced[0].needs is None:
+            self._refuse_run_now(now, forced[0].ref, forced[1], held)
+        return placed, held
+
+    def _place_cpu(
+        self, now: datetime, host: PolicyHost, units: list[tuple[Unit, Needs]], forced: Unit | None
+    ) -> tuple[int, str]:
+        """Start each ready CPU job that fits the workstation's share for jobs; the starts attempted and why the last one left waiting waits."""
+        reason = idle_reason("no-fit")
+        if not units:
+            return 0, reason
+        try:
+            available = mem_available_bytes(self.deps.host)
+        except (CheckError, OSError):
+            available = 0
+        running = [a.spec.needs for a in self.active.values() if a.spec.needs is not None]
+        attempted = 0
+        for unit, needs in units:
+            wait = cpu_wait(host, running, needs, available, MIN_AVAILABLE_BYTES)
+            if wait is not None:
+                reason = wait
+                if unit is forced:
+                    self._refuse_run_now(now, unit[0].ref, unit[1], wait)
+                continue
+            attempted += 1
+            if self._start_placed(now, unit, WORKSTATION, forced):
+                running.append(needs)
+        return attempted, reason
+
+    def _start_placed(self, now: datetime, unit: Unit, host: str, forced: Unit | None) -> bool:
+        """Start the unit on the host and drop its run-now request, in one critical section; whether it started."""
+        with self._critical():
+            started = self._start(now, *unit, host)
+            if unit is forced:
+                self.state.clear_run_now((unit[0].ref, unit[1]))
+        return started
 
     def _read_hosts(self, policy: Policy, ready: list[Unit]) -> list[HostState]:
         """Every policy host's facts for the ready units' models and the held ones; `loaded_seen` keeps the size of a model loaded at the host's own context."""
-        wanted = [model for _, model in ready] + [a.model for a in self.active.values()]
+        wanted = [model for _, model in ready]
+        wanted += [a.model for a in self.active.values() if a.spec.needs is None]
         states = [read_host(host, self.deps.http_json, wanted) for host in policy.hosts.values()]
         for state in states:
             for model in state.at_context:
@@ -399,7 +458,7 @@ class Dispatcher(CriticalSections):
                 tuple(
                     canonical_model(a.model)
                     for a in self.active.values()
-                    if a.host == state.host.name
+                    if a.host == state.host.name and a.spec.needs is None
                 ),
             )
             for state in states
@@ -424,11 +483,7 @@ class Dispatcher(CriticalSections):
                     self._refuse_run_now(now, unit[0].ref, unit[1], reason)
                 continue
             attempted += 1
-            with self._critical():
-                started = self._start(now, *unit, host)
-                if unit is forced:
-                    self.state.clear_run_now((unit[0].ref, unit[1]))
-            if started:
+            if self._start_placed(now, unit, host, forced):
                 _hold(loads, host, model)
         return attempted
 
@@ -445,7 +500,10 @@ class Dispatcher(CriticalSections):
             except (ManifestError, OSError, KeyError) as exc:
                 self._refuse(now, pair.task, f"manifest: {exc}")
                 continue
-            if pair.model not in spec.models:
+            if spec.needs is not None and pair.model:
+                self._refuse(now, pair.task, "a task with needs is listed without a model")
+                continue
+            if spec.needs is None and pair.model not in spec.models:
                 self._refuse(
                     now, pair.task, f"model {pair.model!r} is not in the manifest's models"
                 )

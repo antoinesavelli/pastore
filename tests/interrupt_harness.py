@@ -202,7 +202,9 @@ def _start(
     env: Mapping[str, str],
 ) -> RunHandle:
     """Start the job in its own session without a scope, so it outlives the harness as a scope would."""
-    handle = start_run(spec, run_dir, run_id, url, model, env, wrap=lambda _r, argv, _t: list(argv))
+    handle = start_run(
+        spec, run_dir, run_id, url, model, env, wrap=lambda _r, argv, _t, _n: list(argv)
+    )
     assert isinstance(handle.proc, subprocess.Popen)
     (run_dir.root / "job.pid").write_text(f"{handle.proc.pid}\n")
     return handle

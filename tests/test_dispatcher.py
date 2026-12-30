@@ -73,6 +73,8 @@ class HostSpec:
     max_models: int
     parallel: int
     context: int
+    job_cpus: int = 0
+    job_mem_gib: int = 0
 
 
 WORKSTATION_ONLY = {WORKSTATION: HostSpec(WS_URL, 24, 3, 3, 32768)}
@@ -206,6 +208,7 @@ class Rig:
         self.net = net or FakeNet()
         self.list_jobs(jobs)
         everything = {MODEL, *(m for s in specs for m in s.models), *(p[1] for p in self.pairs)}
+        everything.discard("")  # a CPU job is listed without a model
         for host_spec in self.hosts.values():
             self.net.tags.setdefault(host_spec.url, dict.fromkeys(everything, GIB))
         self.handles: list[FakeHandle] = []
@@ -233,16 +236,20 @@ class Rig:
             self.state.record_contract_pass(s.ref, s.fingerprint, T0)
 
     def list_jobs(self, jobs: Jobs) -> None:
-        """Write a valid v2 policy listing these jobs (and the `watch:` section text, if any); a bare task ref uses the default model."""
+        """Write a valid v2 policy listing these jobs (and the `watch:` section text, if any); a bare task ref uses the default model, and a pair with the model `""` is a CPU job, listed by its task alone."""
         evidence = json.dumps(str(self.root / "evidence.json"))
         self.pairs = [(j, MODEL) if isinstance(j, str) else j for j in jobs]
         listed = "".join(
             f"  - {{task: {t}, model: {json.dumps(m)}, evidence: {evidence}, sha256: {SHA256}}}\n"
+            if m
+            else f"  - {{task: {t}}}\n"
             for t, m in self.pairs
         )
         hosts = "".join(
             f'  {name}: {{url: "{h.url}", vram_gib: {h.vram_gib}, max_models: {h.max_models},'
-            f" parallel: {h.parallel}, context: {h.context}}}\n"
+            f" parallel: {h.parallel}, context: {h.context}"
+            + (f", job_cpus: {h.job_cpus}, job_mem_gib: {h.job_mem_gib}" if h.job_cpus else "")
+            + "}\n"
             for name, h in self.hosts.items()
         )
         self.policy.write_text(
@@ -547,7 +554,7 @@ def test_invariant_job_never_writes_into_a_repo(tmp_path: Path) -> None:
         spec: TaskSpec, run_dir: RunDir, run_id: str, url: str, model: str, env: Mapping[str, str]
     ) -> object:
         return start_run(
-            spec, run_dir, run_id, url, model, env, wrap=lambda _r, argv, _t: list(argv)
+            spec, run_dir, run_id, url, model, env, wrap=lambda _r, argv, _t, _n: list(argv)
         )
 
     rig = Rig(tmp_path, [], [], start=real_start)
