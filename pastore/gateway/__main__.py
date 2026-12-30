@@ -21,6 +21,10 @@ from pastore.state import default_paths
 
 DEFAULT_POLICY = Path(__file__).resolve().parents[2] / "policy.yaml"
 COPY_NAME = "gateway-policy.yaml"
+# aiohttp waits this long for in-flight handlers on SIGTERM, then cancels them and waits as long again, so the process
+# exits in about twice this. Its default (60 s) kept the port closed for up to two minutes. Must stay above 0: aiohttp
+# reads 0 as no limit.
+SHUTDOWN_TIMEOUT_S = 1.0
 
 
 def _log(line: str) -> None:
@@ -109,7 +113,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     _log(f"gateway listening {args.host}:{args.port} policy={source}")
     web.run_app(
-        app, host=args.host, port=args.port, handler_cancellation=True, access_log=None, print=None
+        app,
+        host=args.host,
+        port=args.port,
+        handler_cancellation=True,
+        shutdown_timeout=SHUTDOWN_TIMEOUT_S,
+        access_log=None,
+        print=None,
     )
     return 0
 
