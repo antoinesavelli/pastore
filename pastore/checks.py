@@ -114,7 +114,7 @@ def _exe_path(host: Host, pid: str) -> str | None:
     if not pid.isdigit():
         return None
     link = host.run(["readlink", f"/proc/{pid}/exe"])
-    path = link.stdout.strip().removesuffix(" (deleted)")
+    path = link.stdout.removesuffix("\n").removesuffix(" (deleted)")
     return path if link.returncode == 0 and path.startswith("/") else None
 
 

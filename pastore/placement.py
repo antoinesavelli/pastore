@@ -54,7 +54,8 @@ def need_bytes(facts: ModelFacts, parallel: int) -> int | None:
 
 def card_bytes(host: Host) -> int:
     """The host's usable VRAM in bytes: `vram_gib` as GiB, floored to whole bytes."""
-    return int(host.vram_gib * GIB)
+    over, under = host.vram_gib.as_integer_ratio()  # a float product can overflow
+    return over * GIB // under
 
 
 def free_bytes(load: HostLoad) -> int:

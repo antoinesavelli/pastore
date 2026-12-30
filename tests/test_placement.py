@@ -10,6 +10,7 @@ from pastore.placement import (
     HostLoad,
     ModelFacts,
     base_need,
+    card_bytes,
     free_bytes,
     kv_bytes_per_slot,
     need_bytes,
@@ -428,3 +429,11 @@ def test_d041_an_unknown_kv_size_with_a_loaded_figure_is_placed_on_a_busy_card()
 
 def test_d041_an_unknown_kv_size_is_refused_when_the_only_resident_model_is_itself() -> None:
     assert place(MODEL, [load(EXECUTOR, kv=None, resident={MODEL: SMALL})]) is None
+
+
+def test_the_largest_card_the_policy_accepts_still_has_a_size_in_bytes() -> None:
+    """In floating point, times 2**30 overflowed to infinity, which has no whole number."""
+    huge = 1.7976931348623157e308
+    assert card_bytes(host(WORKSTATION, huge)) == int(huge) * GIB
+    for vram in (20.0, 21.5, 5.6, 1e-05):
+        assert card_bytes(host(WORKSTATION, vram)) == int(vram * GIB)

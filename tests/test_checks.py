@@ -200,6 +200,17 @@ def test_a_sunshine_named_process_in_its_unit_with_another_executable_is_foreign
     assert foreign_gpu_process(unreadable.host) == "sunshine"
 
 
+@pytest.mark.parametrize("end", [" ", "\n", "\t (deleted)"])
+def test_a_path_that_ends_in_a_space_is_another_file(end: str) -> None:
+    cg = {"77": SUNSHINE_CGROUP}
+    path = "/app/bin/sunshine" + end
+    assert foreign_gpu_process(_in_unit("77, sunshine\n", cg, path)) == path.removesuffix(
+        " (deleted)"
+    )
+    monitor = "/usr/bin/cosmic-monitor "
+    assert foreign_gpu_process(Env(apps="42, x\n", links={"42": monitor}).host) == monitor
+
+
 @pytest.mark.parametrize(
     "unit",
     [
