@@ -187,5 +187,6 @@ def test_contract_timeout_is_capped_at_300_seconds(tmp_path: Path) -> None:
         fake=_contacted_fake,
         poll_s=10.0,
     )
-    assert stops == [CONTRACT_TIMEOUT_CAP_S * n for n in (1, 2, 3)]
+    assert CONTRACT_TIMEOUT_CAP_S == 300
+    assert stops == [300, 600, 900]
     assert result.passed and all(s.timed_out for s in result.scenarios)
