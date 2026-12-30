@@ -37,14 +37,18 @@ class CriticalSections:
         else:
             raise TickOverrun(f"tick ran past {bound_s:g} s")
 
+    def raise_late(self) -> None:
+        """Raise the overrun deferred by a critical section, if one is pending and none is in progress."""
+        if not self._depth and self._late is not None:
+            bound, self._late = self._late, None
+            raise TickOverrun(f"tick ran past {bound:g} s")
+
     @contextmanager
     def _critical(self) -> Iterator[None]:
-        """Work that must finish together (a start, one run's end, a stop): an overrun waits for its end."""
+        """Work that must finish together (a start, one run's end, a stop): an overrun waits for its end; on an error the overrun stays pending for `raise_late`."""
         self._depth += 1
         try:
             yield
         finally:
             self._depth -= 1
-        if not self._depth and self._late is not None:
-            bound, self._late = self._late, None
-            raise TickOverrun(f"tick ran past {bound:g} s")
+        self.raise_late()

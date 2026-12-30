@@ -110,7 +110,7 @@ class Dispatcher(CriticalSections):
         self._late = None
         self.state.heartbeat(now)
         policy = self.policy.current()
-        if not self._handle_stop_request(now, policy):
+        if not self._handle_stop_request(now):
             return False
         self._watch_all(now, policy)
         if self.draining:
@@ -160,7 +160,7 @@ class Dispatcher(CriticalSections):
         if gone:
             self.state.record_event(now, "runs-pruned", detail=f"{len(gone)} {gone[0]} {gone[-1]}")
 
-    def _handle_stop_request(self, now: datetime, policy: Policy) -> bool:
+    def _handle_stop_request(self, now: datetime) -> bool:
         mode = "sigterm" if self.terminated else self.state.stop_requested()
         if mode is None:
             return True
@@ -168,23 +168,26 @@ class Dispatcher(CriticalSections):
             # Logged first: on shutdown, systemd may SIGKILL us while the jobs are being stopped.
             self.state.record_event(now, "dispatcher-stop", detail=mode)
             if mode != "graceful":
-                self._stop_all(now, policy)
+                self._stop_all(now)
             self.draining = True
             self.state.clear_stop()
         return bool(self.active)
 
-    def _stop_all(self, now: datetime, policy: Policy) -> None:
-        """Stop the runs still going first; a run whose process had already ended then takes the normal end path, and falls back to `stopped` if that raises."""
+    def _stop_all(self, now: datetime) -> None:
+        """Stop the runs still going first; then a run that had already ended ok is finished (reader, done), and any other end is `stopped`, uncharged."""
         ended = []
         for active in list(self.active.values()):
             code = active.handle.poll()
-            if code is not None:
+            if code is not None and code in active.spec.ok_exit:
                 ended.append((active, code))
                 continue
-            self._stopped(active, now, active.handle.stop(self.deps.host.run))
+            # A non-ok end seen during a stop may be systemd stopping the scope beside us (logout, shutdown).
+            self._stopped(
+                active, now, code if code is not None else active.handle.stop(self.deps.host.run)
+            )
         for active, code in ended:
             try:
-                self._end(active, now, policy, code, False)
+                self._finish(active, now, code, False)
             except Exception as exc:  # noqa: BLE001 - a stop must finish; the error is recorded
                 self._run_error(now, active, exc)
                 self._stopped(active, now, code)
@@ -210,6 +213,7 @@ class Dispatcher(CriticalSections):
                 raise
             except Exception as exc:  # noqa: BLE001 - one run's error must not stop the others
                 self._run_error(now, active, exc)
+                self.raise_late()  # an overrun deferred inside that run's end still ends the tick
 
     def _run_error(self, now: datetime, active: Active, exc: Exception) -> None:
         message = f"{active.run_id}: {type(exc).__name__}: {exc}"
