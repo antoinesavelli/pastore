@@ -99,9 +99,9 @@ def test_new_run_id_is_utc() -> None:
 
 
 def test_scope_argv_is_user_scope_in_heavy_jobs_slice() -> None:
-    argv = scope_argv("r1", ["python3", "x.py"], 7200)
+    argv = scope_argv("r1", ["python3", "x.py"], 7200, which=lambda name: f"/fake/bin/{name}")
     assert argv == [
-        "systemd-run",
+        "/fake/bin/systemd-run",
         "--user",
         "--scope",
         "--quiet",
@@ -116,6 +116,33 @@ def test_scope_argv_is_user_scope_in_heavy_jobs_slice() -> None:
         "x.py",
     ]
     assert "sudo" not in argv and "--user" in argv
+
+
+def test_scope_argv_refuses_to_start_when_systemd_run_is_not_found() -> None:
+    with pytest.raises(FileNotFoundError, match="systemd-run"):
+        scope_argv("r1", ["python3"], 60, which=lambda _name: None)
+
+
+def test_start_run_launches_systemd_run_from_the_dispatchers_path_not_the_jobs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ours, theirs = tmp_path / "ours", tmp_path / "theirs"
+    for folder in (ours, theirs):
+        folder.mkdir()
+        (folder / "systemd-run").write_text("#!/bin/sh\n")
+        (folder / "systemd-run").chmod(0o755)
+    monkeypatch.setenv("PATH", str(ours))
+    spec = make_spec(tmp_path, env={"PATH": str(theirs)})
+    seen: dict[str, Any] = {}
+
+    def popen(argv: list[str], **kwargs: Any) -> FakeProc:
+        seen["argv"] = argv
+        seen.update(kwargs)
+        return FakeProc()
+
+    start_run(spec, make_run_dir(tmp_path / "runs", "r1"), "r1", "http://u", "m1", {}, popen=popen)
+    assert seen["argv"][0] == str(ours / "systemd-run")
+    assert seen["env"]["PATH"] == str(theirs)
 
 
 class FakeProc:

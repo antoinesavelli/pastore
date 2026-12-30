@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from pastore.manifest import ManifestError, load_manifest, parse_duration
+from pastore.manifest import ENV_NAME, ManifestError, load_manifest, parse_duration
 from pastore.spec import BASE_ENV_KEYS, RUN_DIR_ENV, Ready, RunReader, ValidateReader
 
 TASK = """  - id: bench
@@ -241,6 +241,7 @@ def test_invalid_env_names_do_not_reserve_the_empty_key(tmp_path: Path) -> None:
     assert str(info.value).splitlines() == [
         "bench: ollama_env must match [A-Z_][A-Z0-9_]*",
         "bench: model_env must match [A-Z_][A-Z0-9_]*",
+        "bench: env names [''] must match [A-Z_][A-Z0-9_]*",
     ]
 
 
@@ -282,3 +283,81 @@ def test_fingerprint_changes_with_the_consumer_root(tmp_path: Path) -> None:
     one = load_manifest(write(make_root(tmp_path / "a"), TASK), "torra", fake_which)
     two = load_manifest(write(make_root(tmp_path / "b"), TASK), "torra", fake_which)
     assert one["bench"].fingerprint != two["bench"].fingerprint
+
+
+def test_fingerprint_changes_with_the_consumer_name(tmp_path: Path) -> None:
+    path = write(make_root(tmp_path), TASK)
+    one = load_manifest(path, "torra", fake_which)["bench"]
+    two = load_manifest(path, "other", fake_which)["bench"]
+    assert one.fingerprint != two.fingerprint
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "kind"),
+    [
+        ("cwd: .\n", "cwd: .\n    extra: " + "[" * 2000 + "]" * 2000 + "\n", "RecursionError"),
+        ("cwd: .\n", "cwd: .\n    extra: " + "9" * 5000 + "\n", "ValueError"),
+        ("timeout: 2h", "timeout: " + "9" * 5000 + "s", "ValueError"),
+        ("cwd: .\n", "cwd: .\n    extra: !!python/name:os.system x\n", "could not determine"),
+    ],
+    ids=["deep-nesting", "huge-int", "huge-duration", "python-tag"],
+)
+def test_crafted_input_is_a_manifest_error_naming_the_file(
+    tmp_path: Path, old: str, new: str, kind: str
+) -> None:
+    path = write(make_root(tmp_path), TASK.replace(old, new))
+    with pytest.raises(ManifestError, match=kind) as info:
+        load_manifest(path, "torra", fake_which)
+    assert str(path) in str(info.value)
+
+
+def test_yaml_aliases_are_refused_and_anchors_alone_still_parse(tmp_path: Path) -> None:
+    root = make_root(tmp_path)
+    anchored = TASK.replace("env: {MODE: fast}", "env: &e {MODE: fast}")
+    assert load_manifest(write(root, anchored), "torra", fake_which)["bench"].env == {
+        "MODE": "fast"
+    }
+    with pytest.raises(ManifestError, match="aliases are not allowed"):
+        load(root, anchored + OTHER.replace("env: {MODE: fast}", "env: *e"))
+
+
+def test_nested_aliases_are_refused_before_they_expand(tmp_path: Path) -> None:
+    levels = ["a0: &a0 [" + ", ".join(["x"] * 10) + "]"]
+    levels += [f"a{i}: &a{i} [" + ", ".join([f"*a{i - 1}"] * 10) + "]" for i in range(1, 7)]
+    entry = TASK.replace("cwd: .\n", "cwd: .\n    extra: {" + ", ".join(levels) + "}\n")
+    with pytest.raises(ManifestError, match="aliases are not allowed"):
+        load(make_root(tmp_path), entry)
+
+
+def test_env_names_must_be_environment_variable_names(tmp_path: Path) -> None:
+    entry = TASK.replace("env: {MODE: fast}", 'env: {"A=B": x, lower: y, MODE: fast}')
+    with pytest.raises(ManifestError) as info:
+        load(make_root(tmp_path), entry)
+    assert str(info.value).splitlines() == [
+        f"bench: env names ['A=B', 'lower'] must match {ENV_NAME.pattern}"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "fragment"),
+    [
+        ("env: {MODE: fast}", 'env: {MODE: "a\\0b"}', "env values may not hold a NUL byte"),
+        ("argv: [.venv/bin/python, -m, bench]", 'argv: [.venv/bin/python, "a\\0"]', "argv items"),
+        ("read.py]}", '"r\\0"]}', "reader.run items"),
+        (
+            "reader: {run: [.venv/bin/python, read.py]}",
+            'reader: {validate: [torra, "c\\0"], review: owner}',
+            "reader.validate items",
+        ),
+        (
+            "cwd: .\n",
+            'cwd: .\n    ready: {every: 1h, check: [torra, "\\0"]}\n',
+            "ready.check items",
+        ),
+    ],
+)
+def test_nul_bytes_are_refused_in_env_values_and_every_argv(
+    tmp_path: Path, old: str, new: str, fragment: str
+) -> None:
+    with pytest.raises(ManifestError, match=f"^bench: {fragment}"):
+        load(make_root(tmp_path), TASK.replace(old, new))

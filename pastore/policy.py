@@ -1,6 +1,6 @@
 """Parse and validate policy.yaml v2 (hosts, sources, consumers, listed pairs, the optional watch), keep the last good copy, render and edit.
 
-Depends on: policy_fields (the field validators and YAML quoting), policy_watch (the `watch:` parser and renderer), spec (Host, Level, Pair, SourceRule, WatchConfig, WORKSTATION and the source-kind lists), PyYAML and stdlib only.
+Depends on: policy_fields (the field validators, YAML quoting, the alias-refusing loader and the crafted-input errors), policy_watch (the `watch:` parser and renderer), spec (Host, Level, Pair, SourceRule, WatchConfig, WORKSTATION and the source-kind lists), PyYAML and stdlib only.
 """
 
 import difflib
@@ -13,10 +13,17 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import yaml
-from yaml.composer import ComposerError
 from yaml.constructor import ConstructorError
 
-from pastore.policy_fields import check_fields, matching, positive, quote, yaml_key
+from pastore.policy_fields import (
+    CRAFTED,
+    NoAliasLoader,
+    check_fields,
+    matching,
+    positive,
+    quote,
+    yaml_key,
+)
 from pastore.policy_watch import parse_watch, render_watch
 from pastore.spec import (
     EXCLUDABLE_KINDS,
@@ -335,14 +342,8 @@ def _parse_gateway_names(raw: object, problems: list[str]) -> tuple[str, ...]:
     return tuple(names)
 
 
-class _UniqueKeyLoader(yaml.SafeLoader):
-    """SafeLoader that refuses aliases (a few hundred bytes of nested ones expand to gigabytes), merge keys and a mapping key written twice (PyYAML keeps the last)."""
-
-    def compose_node(self, parent: yaml.Node | None, index: Any) -> yaml.Node | None:
-        event = self.peek_event()  # type: ignore[no-untyped-call]  # types-PyYAML leaves the parser untyped
-        if isinstance(event, yaml.AliasEvent):
-            raise ComposerError(None, None, "aliases are not allowed", event.start_mark)
-        return super().compose_node(parent, index)
+class _UniqueKeyLoader(NoAliasLoader):
+    """NoAliasLoader that also refuses merge keys and a mapping key written twice (PyYAML keeps the last)."""
 
     def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Hashable, Any]:
         if any(key.tag == MERGE_TAG for key, _ in node.value):
@@ -355,18 +356,13 @@ class _UniqueKeyLoader(yaml.SafeLoader):
         return mapping
 
 
-# What PyYAML's constructors and the validators' own messages raise on crafted input: nested too deep, an int over
-# 4300 digits, a bad explicit tag. None of it may stall the dispatcher's tick or stop the gateway from starting.
-_CRAFTED = (RecursionError, ValueError, TypeError, KeyError, AttributeError, IndexError)
-
-
 def parse_policy(text: str) -> Policy:
     """Validate policy text; raise PolicyError listing every problem found."""
     try:
         return _parse(text)
     except yaml.YAMLError as exc:
         raise PolicyError(f"invalid YAML: {exc}") from exc
-    except _CRAFTED as exc:
+    except CRAFTED as exc:
         raise PolicyError(f"invalid policy: {type(exc).__name__}: {exc}") from exc
 
 

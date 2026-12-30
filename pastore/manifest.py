@@ -1,6 +1,6 @@
 """Parse and validate a consumer's gpu-tasks.yaml into TaskSpecs: schema, path rule (R5), per-task fingerprints.
 
-Depends on: pastore.spec, PyYAML and stdlib only.
+Depends on: pastore.spec, pastore.policy_fields (the alias-refusing loader, the crafted-input errors), PyYAML and stdlib only.
 """
 
 import hashlib
@@ -13,6 +13,7 @@ from pathlib import Path
 
 import yaml
 
+from pastore.policy_fields import CRAFTED, NoAliasLoader
 from pastore.spec import BASE_ENV_KEYS, RUN_DIR_ENV, Ready, RunReader, TaskSpec, ValidateReader
 
 ALLOWED_BARE = frozenset({"torra", "opencode"})
@@ -50,6 +51,8 @@ def _argv(value: object, name: str) -> tuple[str, ...]:
         raise ManifestError(f"{name} must be a list, never a shell string")
     if not isinstance(value, list) or not value or not all(isinstance(a, str) for a in value):
         raise ManifestError(f"{name} must be a non-empty list of strings")
+    if any("\0" in a for a in value):
+        raise ManifestError(f"{name} items may not hold a NUL byte")
     return tuple(value)
 
 
@@ -102,6 +105,12 @@ def _env(value: object, ollama_env: str, model_env: str) -> dict[str, str]:
         isinstance(k, str) and isinstance(v, str) for k, v in value.items()
     ):
         raise ManifestError("env must be a mapping of string to string")
+    bad = sorted(k for k in value if not ENV_NAME.fullmatch(k))
+    if bad:
+        raise ManifestError(f"env names {bad} must match {ENV_NAME.pattern}")
+    nul = sorted(k for k, v in value.items() if "\0" in v)
+    if nul:
+        raise ManifestError(f"env values may not hold a NUL byte: {nul}")
     reserved = (RESERVED_ENV | ({ollama_env, model_env} - {""})) & set(value)
     if reserved:
         raise ManifestError(f"env may not set {sorted(reserved)}; pastore owns them")
@@ -232,7 +241,14 @@ def _entries(data: object) -> list[object]:
 def load_manifest(path: Path, consumer: str, which: Which = shutil.which) -> dict[str, TaskSpec]:
     """Validate a gpu-tasks.yaml; return its tasks by id or raise ManifestError listing every problem."""
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        return _load(path, consumer, which)
+    except CRAFTED as exc:
+        raise ManifestError(f"invalid manifest {path}: {type(exc).__name__}: {exc}") from exc
+
+
+def _load(path: Path, consumer: str, which: Which) -> dict[str, TaskSpec]:
+    try:
+        data = yaml.load(path.read_text(encoding="utf-8"), Loader=NoAliasLoader)
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
         raise ManifestError(f"cannot read {path}: {exc}") from exc
     root = path.parent.resolve()
