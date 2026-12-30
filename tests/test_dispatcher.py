@@ -1852,10 +1852,11 @@ class ExitedHandle(FakeHandle):
 
 
 @pytest.mark.parametrize("mode", ["now", "sigterm"])
-@pytest.mark.parametrize(("code", "status", "attempts"), [(0, "done", 0), (1, "failed", 1)])
-def test_a_stop_ends_a_run_that_had_already_ended_by_its_true_outcome(
+@pytest.mark.parametrize(("code", "status", "attempts"), [(0, "done", 0), (1, "stopped", 0)])
+def test_a_stop_ends_a_run_that_had_already_ended_ok_as_done_and_any_other_as_stopped(
     tmp_path: Path, mode: str, code: int, status: str, attempts: int
 ) -> None:
+    """At logout systemd may kill the job scopes beside pastore, so a non-ok end seen during a stop is not charged."""
     rig = Rig(tmp_path, [task(tmp_path, "a")], ["c/a"])
     rig.deps = replace(rig.deps, start=lambda *a: ExitedHandle([code]))
     rig.d = Dispatcher(rig.deps, rig.state, PolicyCache(rig.policy, lambda _m: None))
@@ -1869,7 +1870,7 @@ def test_a_stop_ends_a_run_that_had_already_ended_by_its_true_outcome(
     [run] = rig.state.runs_with_status(status)
     job = rig.state.get_job("c/a", MODEL)
     assert run.exit_code == code and job is not None and job.attempts == attempts
-    assert rig.state.runs_with_status("stopped") == []
+    assert job.status == ("done" if code == 0 else "pending") and rig.events("failed") == []
     assert rig.run_in_calls == ([["./read"]] if code == 0 else [])
     [stop] = rig.events("dispatcher-stop")
     assert all(stop.id < e.id for e in rig.events("run-end"))
@@ -1947,3 +1948,87 @@ def test_an_ok_end_resets_the_attempts_whatever_its_reader_says(
     rig.tick()
     job = rig.state.get_job("c/a", MODEL)
     assert job is not None and (job.status, job.attempts, job.crash_streak) == (status, 0, 0)
+
+
+def test_an_overrun_deferred_inside_a_run_end_that_raises_still_ends_the_tick(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    specs = [
+        task(tmp_path, "a", models=("m1",)),
+        task(tmp_path, "b", models=("m2",), ready=Ready(1, ("./ready",))),
+    ]
+    rig = Rig(tmp_path, specs, [("c/a", "m1")])
+    rig.tick()
+    rig.list_jobs([("c/a", "m1"), ("c/b", "m2")])
+
+    def alarm_then_raise(*_args: object) -> None:
+        rig.d.overrun(TICK_BOUND_S)  # the tick bound fires inside the run's end
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(rig.d, "_read", alarm_then_raise)
+    rig.clock.advance(30)
+    assert _guarded_tick(rig.d, rig.state, rig.clock) is True
+    details = sorted(e.detail for e in rig.events("tick-error"))
+    assert any("RuntimeError: boom" in d for d in details)
+    assert "TickOverrun: tick ran past 60 s" in details
+    assert rig.run_in_calls == []  # the rest of the tick did not run past its bound
+
+
+def test_a_kill_during_a_stop_leaves_none_of_the_stop_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = Rig(tmp_path, [task(tmp_path, "a")], ["c/a"])
+    rig.next_codes = [None]
+    rig.tick()
+
+    def die(_job: object) -> None:
+        raise Killed
+
+    monkeypatch.setattr(rig.state, "upsert_job", die)
+    rig.state.request_stop("now")
+    with pytest.raises(Killed):
+        rig.tick()
+    monkeypatch.undo()
+    [run] = rig.state.runs_with_status("running")
+    assert run.ended_at is None and rig.job_status("a") == "running"
+    assert rig.events("run-end") == []
+
+
+def test_a_kill_during_an_outage_release_leaves_none_of_it_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = fleet_rig(tmp_path, net_of({}, {"only": GIB}), [("c/a", "only")], models=("only",))
+    rig.next_codes = [1]
+    rig.tick()
+    rig.net.version_down.add(EX_URL)
+
+    def die(_job: object) -> None:
+        raise Killed
+
+    monkeypatch.setattr(rig.state, "upsert_job", die)
+    with pytest.raises(Killed):
+        rig.tick()
+    monkeypatch.undo()
+    [run] = rig.state.runs_with_status("running")
+    assert run.ended_at is None and rig.job_status("a", "only") == "running"
+    assert rig.events("run-end") == []
+
+
+def test_a_kill_during_recovery_leaves_none_of_it_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = Rig(tmp_path, [task(tmp_path, "a")], ["c/a"])
+    rig.next_codes = [None]
+    rig.tick()
+    restarted = Dispatcher(rig.deps, rig.state, PolicyCache(rig.policy, lambda _m: None))
+
+    def die(_job: object) -> None:
+        raise Killed
+
+    monkeypatch.setattr(rig.state, "upsert_job", die)
+    with pytest.raises(Killed):
+        restarted.recover(rig.clock())
+    monkeypatch.undo()
+    [run] = rig.state.runs_with_status("running")
+    assert run.ended_at is None and rig.job_status("a") == "running"
+    assert rig.events("recover") == []
