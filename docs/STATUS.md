@@ -8,7 +8,7 @@ front door (`pastore-gateway.service`, `:11434`) are user services on the workst
 (`pastore-executor-link.service`) reaches the second Ollama host. It is a single-user tool. The real `policy.yaml` is
 private and gitignored; `policy.example.yaml` is the placeholder the repo ships.
 
-**Tests.** About 1,700 tests (1,720 on 2026-12-24), all against fakes: no test touches a real GPU, a real Ollama
+**Tests.** About 1,800 tests (1,786 on 2026-12-30), all against fakes: no test touches a real GPU, a real Ollama
 or real systemd. ruff, `ruff format --check` and `mypy --strict` are clean. v5 was built in units by AI coding agents,
 each unit checked by a separate fresh reviewer against the tests and checks; the owner decides what is listed.
 
@@ -23,7 +23,7 @@ each unit checked by a separate fresh reviewer against the tests and checks; the
 | 5a Interruption tests (R34) and the foreign-workload watch (R35) | Done |
 | 5 Consumers, listing and activation (R29) | Done |
 | 6, 6b Review and fix rounds with fresh reviewers; hardening from the owner's answers (D-050, D-052) | Done |
-| 7 Audit | Pending by the owner's call (D-053) |
+| 7 Audit | Run 2026-12-29; the fixes that reverse no decision are in D-068, the rest wait for the owner |
 | 8 Soak and close | Remaining |
 
 ## Open items
