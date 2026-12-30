@@ -12,6 +12,9 @@ Type=simple
 ExecStart=/usr/bin/ssh -N -T -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o ConnectTimeout=10 -o ControlMaster=no -o ControlPath=none -L 127.0.0.1:11436:127.0.0.1:11434 second-host
 Restart=always
 RestartSec=10
+# While the second host is away the wait between tries grows from 10 s to 60 s.
+RestartSteps=5
+RestartMaxDelaySec=60
 MemoryMax=64M
 MemorySwapMax=0
 

@@ -83,10 +83,12 @@ def test_link_unit_forwards_loopback_only_and_fails_on_a_lost_forward() -> None:
 
 
 def test_link_unit_never_gives_up_restarting() -> None:
-    """R26, R27: the link restarts 10 s after any exit with no start limit, capped at 64M with no swap."""
+    """R26, R27, D-071: the link restarts 10 s after an exit, up to 60 s in a long outage, with no start limit."""
     unit = _directives(LINK_UNIT)
     assert unit["Restart"] == "always"
     assert unit["RestartSec"] == "10"
+    assert unit["RestartSteps"] == "5"
+    assert unit["RestartMaxDelaySec"] == "60"
     assert unit["StartLimitIntervalSec"] == "0"
     assert unit["MemoryMax"] == "64M"
     assert unit["MemorySwapMax"] == "0"
