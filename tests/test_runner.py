@@ -118,9 +118,24 @@ def test_scope_argv_is_user_scope_in_heavy_jobs_slice() -> None:
     assert "sudo" not in argv and "--user" in argv
 
 
-def test_scope_argv_refuses_to_start_when_systemd_run_is_not_found() -> None:
+@pytest.mark.parametrize("found", [None, "systemd-run", "./systemd-run", "bin/systemd-run"])
+def test_scope_argv_refuses_to_start_unless_systemd_run_is_an_absolute_path(
+    found: str | None,
+) -> None:
     with pytest.raises(FileNotFoundError, match="systemd-run"):
-        scope_argv("r1", ["python3"], 60, which=lambda _name: None)
+        scope_argv("r1", ["python3"], 60, which=lambda _name: found)
+
+
+@pytest.mark.parametrize("entry", ["", "."])
+def test_scope_argv_refuses_a_relative_path_entry_on_pastores_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    (tmp_path / "systemd-run").write_text("#!/bin/sh\n")
+    (tmp_path / "systemd-run").chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", f"{entry}:{tmp_path / 'none'}")
+    with pytest.raises(FileNotFoundError, match="systemd-run"):
+        scope_argv("r1", ["python3"], 60)
 
 
 def test_start_run_launches_systemd_run_from_the_dispatchers_path_not_the_jobs(

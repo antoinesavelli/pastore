@@ -3,6 +3,7 @@
 Depends on: pastore.spec (TaskSpec); every systemctl call goes through an injected `run` callable.
 """
 
+import os
 import re
 import shutil
 import subprocess
@@ -124,8 +125,8 @@ def scope_argv(
         *argv,
     ]
     exe = which(wrapped[0])
-    if exe is None:
-        raise FileNotFoundError(f"{wrapped[0]} is not on pastore's PATH")
+    if exe is None or not os.path.isabs(exe):
+        raise FileNotFoundError(f"{wrapped[0]} is not on pastore's PATH as an absolute path")
     return [exe, *wrapped[1:]]
 
 
