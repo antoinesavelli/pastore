@@ -249,7 +249,7 @@ def test_ps_gives_size_vram_as_resident_and_size_as_loaded() -> None:
             {"name": "b", "size": 7, "size_vram": 7},
         ]
     }
-    resident, loaded = ps_sizes(make_host(), Recorder({"/api/ps": ps}))
+    resident, loaded, _ = ps_sizes(make_host(), Recorder({"/api/ps": ps}))
     assert resident == {"a:latest": 90, "b:latest": 7}
     assert loaded == {"a:latest": 120, "b:latest": 7}
     state = read_host(make_host(), Recorder({"/api/ps": ps}), [])
@@ -271,13 +271,17 @@ def test_tags_read_size_and_ignore_other_fields() -> None:
 
 def test_ps_accepts_zero_sizes_and_ignores_other_fields() -> None:
     ps = {"models": [{"name": "a", "size_vram": 0, "size": 0, "expires_at": "later"}]}
-    assert ps_sizes(make_host(), Recorder({"/api/ps": ps})) == ({"a:latest": 0}, {"a:latest": 0})
+    assert ps_sizes(make_host(), Recorder({"/api/ps": ps})) == (
+        {"a:latest": 0},
+        {"a:latest": 0},
+        frozenset(),
+    )
 
 
 def test_empty_models_lists_are_valid() -> None:
     recorder = Recorder({"/api/tags": {"models": []}, "/api/ps": {"models": []}})
     assert model_sizes(make_host(), recorder) == {}
-    assert ps_sizes(make_host(), recorder) == ({}, {})
+    assert ps_sizes(make_host(), recorder) == ({}, {}, frozenset())
 
 
 @pytest.mark.parametrize(("path", "payload"), MALFORMED)

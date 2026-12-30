@@ -163,6 +163,8 @@ def _host_run(config: Config, runs_dir: Path) -> Callable[[Sequence[str]], Compl
             return _done(argv, f"{DRIVER}-0ubuntu0.24.04.1\n")
         elif argv[0] == "nvidia-smi":
             return _done(argv, "1, /usr/bin/cosmic-monitor\n")
+        elif argv[0] == "readlink":
+            return _done(argv, "/usr/bin/cosmic-monitor\n")
         return _done(argv)
 
     return run

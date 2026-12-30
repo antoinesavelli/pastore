@@ -86,6 +86,7 @@ class FakeNet:
     def __init__(self) -> None:
         self.tags: dict[str, dict[str, int]] = {}
         self.ps: dict[str, dict[str, tuple[int, int]]] = {}
+        self.ps_context: dict[str, int] = {}
         self.info: dict[str, dict[str, object]] = {}
         self.link_down: set[str] = set()
         self.version_down: set[str] = set()
@@ -105,8 +106,11 @@ class FakeNet:
             return {"models": [{"name": n, "size": s} for n, s in self.tags.get(base, {}).items()]}
         if path == "ps":
             rows = self.ps.get(base, {})
+            context = {"context_length": self.ps_context[base]} if base in self.ps_context else {}
             return {
-                "models": [{"name": n, "size_vram": v, "size": s} for n, (v, s) in rows.items()]
+                "models": [
+                    {"name": n, "size_vram": v, "size": s, **context} for n, (v, s) in rows.items()
+                ]
             }
         assert path == "show" and body is not None
         return {"model_info": self.info.get(str(body["model"]), INFO)}
@@ -160,6 +164,7 @@ def host(
         {
             "dpkg-query": RecordingRunner.ok("580.178.04-0ubuntu0.24.04.1"),
             "nvidia-smi": RecordingRunner.ok(apps),
+            "readlink": RecordingRunner.ok(apps.partition(", ")[2]),
         }
     )
 
@@ -328,7 +333,7 @@ def test_invariant_driver_mismatch_refuses_dispatch(tmp_path: Path) -> None:
 
 
 def test_foreign_gpu_process_blocks_start(tmp_path: Path) -> None:
-    apps = "1, /usr/bin/cosmic-monitor\n2, /opt/game/bin/game\n"
+    apps = "2, /opt/game/bin/game\n"
     rig = Rig(tmp_path, [task(tmp_path, "a")], ["c/a"], host=host(apps=apps))
     rig.tick()
     assert rig.state.idle_reason() == "gpu-foreign:/opt/game/bin/game"
@@ -1164,19 +1169,27 @@ def test_a_model_already_resident_on_the_workstation_goes_there(tmp_path: Path) 
     assert run.host == WORKSTATION
 
 
-def test_the_last_loaded_size_replaces_the_estimate_even_after_the_model_unloads(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("context", "fits"),
+    [(8192, False), (65536, True), (4096, True), (None, True)],
+)
+def test_a_loaded_size_outlives_the_model_only_if_it_was_loaded_at_the_hosts_context(
+    tmp_path: Path, context: int | None, fits: bool
 ) -> None:
-    net = net_of({MODEL: 5 * GIB}, {MODEL: 5 * GIB})
+    """The figure someone's large-context load left must not keep the pair off an empty card (D-069)."""
+    assert FLEET[EXECUTOR].context == 8192
+    net = net_of({}, {MODEL: 5 * GIB})
     net.ps[EX_URL] = {MODEL: (6 * GIB, 11 * GIB)}
-    rig = fleet_rig(tmp_path, net, ["c/a"], ids=("a", "b"))
+    if context is not None:
+        net.ps_context[EX_URL] = context
+    rig = fleet_rig(tmp_path, net, ["c/a"])
     rig.next_codes = [None]
+    rig.tick()  # loaded at 11 GiB: over the 10 GiB card, whatever its context
+    assert rig.handles == [] and rig.state.idle_reason() == "no-fit"
+    net.ps.clear()
     rig.tick()
-    assert [r.host for r in rig.state.runs_with_status("running")] == [WORKSTATION]
-    net.ps.clear()  # unloaded from the executor; the 11 GiB seen there is remembered
-    rig.list_jobs(["c/a", "c/b"])
-    rig.tick()
-    assert len(rig.handles) == 1 and rig.job_status("b") == "pending"
+    assert (len(rig.handles) == 1) is fits
+    assert rig.state.idle_reason() == (None if fits else "no-fit")
 
 
 def test_a_pair_listed_later_is_placed_next_to_a_run_already_in_flight(tmp_path: Path) -> None:

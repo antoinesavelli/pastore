@@ -15,6 +15,7 @@ from pastore.spec import WORKSTATION, TaskSpec, idle_reason
 from pastore.state import JobRow
 
 MAX_ATTEMPTS = 3
+LINK_UNIT = "pastore-executor-link.service"
 
 
 @dataclass(frozen=True)
@@ -91,11 +92,30 @@ def gateway_outage(get: HttpJson, status_url: str, since: datetime) -> bool:
     return restarted.tzinfo is not None and restarted > since
 
 
-def outage_reason(active: Active, policy: Policy, get: HttpJson, ollama_url: str) -> str | None:
-    """Check 9 and D-050 (4): the idle reason of the outage that cut a non-ok end short (`executor-down` for a lost non-workstation host, else `ollama-down` for a gateway that is down or restarted since the run began), or None."""
+def link_restarted(run: Runner, since: datetime) -> bool:
+    """True when the executor link's unit last started after `since`: the link dropped, even if it is back by now."""
+    result = run(
+        [
+            "systemctl",
+            "--user",
+            "show",
+            LINK_UNIT,
+            "--property=ExecMainStartTimestamp",
+            "--timestamp=unix",
+        ]
+    )
+    started = result.stdout.strip().partition("=@")[2]
+    return result.returncode == 0 and started.isdecimal() and int(started) > since.timestamp()
+
+
+def outage_reason(
+    active: Active, policy: Policy, get: HttpJson, ollama_url: str, run: Runner
+) -> str | None:
+    """Check 9 and D-050 (4): the idle reason of the outage that cut a non-ok end short (`executor-down` for a non-workstation host that is lost, or whose link restarted since the run began, else `ollama-down` for a gateway that is down or restarted since the run began), or None."""
     host = policy.hosts.get(active.host)
-    if host is not None and host.name != WORKSTATION and executor_reason(host, get) is not None:
-        return idle_reason("executor-down")
+    if host is not None and host.name != WORKSTATION:
+        if executor_reason(host, get) is not None or link_restarted(run, active.started_at):
+            return idle_reason("executor-down")
     down = gateway_outage(get, ollama_url + "/pastore/status", active.started_at)
     return idle_reason("ollama-down") if down else None
 

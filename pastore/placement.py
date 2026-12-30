@@ -13,7 +13,7 @@ GIB = 1024**3
 
 @dataclass(frozen=True)
 class ModelFacts:
-    """One model on one host: tag size, KV bytes per slot (None when unknown), last loaded size seen."""
+    """One model on one host: tag size, KV bytes per slot (None when unknown), loaded size (now, or as last seen at the host's own context)."""
 
     size: int
     kv_per_slot: int | None
@@ -44,7 +44,7 @@ def base_need(size: int) -> int:
 
 
 def need_bytes(facts: ModelFacts, parallel: int) -> int | None:
-    """VRAM in bytes a model needs on a host: the loaded figure once seen, else the estimate, None if KV is unknown."""
+    """VRAM in bytes a model needs on a host: the loaded figure when there is one, else the estimate, None if KV is unknown."""
     if facts.loaded is not None:
         return facts.loaded
     if facts.kv_per_slot is None:

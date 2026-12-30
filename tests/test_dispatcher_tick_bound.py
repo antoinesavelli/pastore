@@ -5,6 +5,7 @@ Depends on: pastore.tick_bound, tests/test_dispatcher.py (Rig, FakeHandle, host,
 
 import contextlib
 import inspect
+import json
 import signal
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -22,8 +23,20 @@ from pastore.policy import PolicyCache, PolicyError, parse_policy
 from pastore.runner import RunDir
 from pastore.spec import Ready, TaskSpec
 from pastore.state import open_state
-from pastore.tick_bound import TickOverrun
-from tests.test_dispatcher import MODEL, FakeHandle, FakeNet, Rig, host, task
+from pastore.tick_bound import TickOverrun, bounded
+from tests.fakes import RecordingRunner
+from tests.test_dispatcher import (
+    GIB,
+    MODEL,
+    T0,
+    FakeHandle,
+    FakeNet,
+    Rig,
+    fleet_rig,
+    host,
+    net_of,
+    task,
+)
 from tests.test_dispatcher_gateway_outage import Gateway, not_a_gateway
 
 BOUND_S = 0.3
@@ -767,3 +780,41 @@ def test_aliases_are_refused_before_anything_is_expanded(depth: int) -> None:
         parse_policy(laughs(depth))
     # Depth stays small: if the guard ever regressed, depth 9 would expand to gigabytes and kill the run.
     assert time.monotonic() - started < 1.0
+
+
+def test_a_timer_inside_another_leaves_the_outer_one_the_time_it_has_left() -> None:
+    with bounded(50.0):
+        with bounded(5.0):
+            assert 4.0 < signal.getitimer(signal.ITIMER_REAL)[0] <= 5.0
+            time.sleep(0.2)
+        assert 45.0 < signal.getitimer(signal.ITIMER_REAL)[0] <= 49.9
+    assert signal.getitimer(signal.ITIMER_REAL) == NO_TIMER
+
+
+def test_a_timer_inside_another_never_outlasts_it() -> None:
+    signal.signal(signal.SIGALRM, lambda _s, _f: None)
+    with bounded(5.0), bounded(50.0):
+        assert 0.0 < signal.getitimer(signal.ITIMER_REAL)[0] <= 5.0
+
+
+def test_a_watch_pattern_that_runs_away_costs_its_own_bound_not_the_tick(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nested repetition over one unlucky line would hold the tick (27 letters take seconds, 60 take years): the watch reads `unreadable` and the tick ends clean (D-069)."""
+    monkeypatch.setattr(dispatcher_module, "WATCH_BOUND_S", 0.2)
+    signals = "- {name: s, unit: u.service, good: '(a+)+$', bad: 'never'}"
+    net = net_of({MODEL: GIB})
+    rig = fleet_rig(
+        tmp_path, net, ["c/a"], watch=f"watch:\n  status: s\n  signals:\n    {signals}\n"
+    )
+    rig.next_codes = [None]
+    line = {"__REALTIME_TIMESTAMP": f"{int(T0.timestamp())}000000", "MESSAGE": "a" * 27 + "b"}
+    runner = rig.deps.host.run
+    assert isinstance(runner, RecordingRunner)
+    runner.results["journalctl"] = RecordingRunner.ok(json.dumps(line) + "\n")
+    drive = Drive(rig, monkeypatch)
+    started = time.monotonic()
+    drive.run(lambda _n: rig.state.request_stop("now"), bound_s=60.0)
+    assert time.monotonic() - started < 10.0
+    assert rig.state.workload_watch() == "unreadable: over 0.2 s"
+    assert drive.overruns() == [] and len(rig.handles) == 1

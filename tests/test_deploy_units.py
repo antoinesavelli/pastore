@@ -36,6 +36,14 @@ def test_dispatcher_unit_restarts_on_failure_only_and_gives_up() -> None:
     assert "OnFailure" not in unit
 
 
+def test_dispatcher_unit_is_capped_at_2g_and_outlives_a_child_killed_for_memory() -> None:
+    """D-069: readers and ready checks share the unit's memory; one that is OOM-killed must not stop the dispatcher."""
+    unit = _directives()
+    assert unit["MemoryMax"] == "2G"
+    assert unit["MemorySwapMax"] == "0"
+    assert unit["OOMPolicy"] == "continue"
+
+
 def test_dispatcher_unit_is_a_user_unit_without_sudo() -> None:
     """It installs under default.target, names no User=, and nothing in it escalates privileges."""
     unit = _directives()

@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 
 TICK_BOUND_S = 60.0
+WATCH_BOUND_S = 10.0
 
 
 class TickOverrun(Exception):
@@ -16,12 +17,16 @@ class TickOverrun(Exception):
 
 @contextmanager
 def bounded(seconds: float) -> Iterator[None]:
-    """Run the body under a one-shot SIGALRM timer (0 arms none), disarmed the moment the body returns or raises."""
+    """Run the body under a one-shot SIGALRM timer (0 arms none), disarmed the moment the body returns or raises; inside another timer it gets at most the time that one has left, and that one then goes on."""
+    outer = signal.getitimer(signal.ITIMER_REAL)[0]
+    seconds = min(seconds, outer) if outer else seconds
     signal.setitimer(signal.ITIMER_REAL, seconds)
     try:
         yield
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
+        spent = seconds - signal.setitimer(signal.ITIMER_REAL, 0)[0]
+        if outer:
+            signal.setitimer(signal.ITIMER_REAL, max(outer - spent, 0.001))
 
 
 class CriticalSections:

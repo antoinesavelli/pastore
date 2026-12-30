@@ -16,10 +16,24 @@ while read -r _ local_sha _ _; do
     # Assigned first, so `set -e` stops on a git failure instead of reading it as "no hit".
     in_files="$(git -c log.showRoot=true log -m -S "$disk" --format=%h "${new[@]}")"
     in_messages="$(git log -F --grep="$disk" --format=%h "${new[@]}")"
-    if [[ -n "$in_files$in_messages" ]]; then
-      echo "pre-push: unpublished commits name a data disk; push blocked:" $in_files $in_messages >&2
+    # Paths are compared with a leading slash, as `mnt/x/f` in the repo is `/mnt/x/f` under its root.
+    # -z, or git quotes a name that holds a quote, tab or backslash.
+    paths="$(git -c log.showRoot=true log -z -m --name-only --format= "${new[@]}" | tr '\n\0' ' \n')"
+    in_paths="$(sed 's|^|/|' <<<"$paths" | grep -F -- "$disk" || true)"
+    if [[ -n "$in_files$in_messages$in_paths" ]]; then
+      echo "pre-push: unpublished commits name a data disk; push blocked:" $in_files $in_messages $in_paths >&2
       exit 1
     fi
+    # An annotated tag carries its own message, and may point at another tag.
+    object="$local_sha"
+    while [[ "$(git cat-file -t "$object")" == tag ]]; do
+      tag="$(git cat-file tag "$object")"
+      if grep -qF -- "$disk" <<<"$tag"; then
+        echo "pre-push: a tag names a data disk; push blocked: $object" >&2
+        exit 1
+      fi
+      object="$(sed -n '1s/^object //p' <<<"$tag")"
+    done
   done <<<"$disks"
   gitleaks git --redact --no-banner --log-opts="$local_sha" "$root"
 done

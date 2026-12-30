@@ -49,7 +49,12 @@ class Env:
         meminfo: str = MEM_OK,
         http: int | OSError = 200,
         plain_smi_code: int | None = None,
+        links: dict[str, str] | None = None,
+        cgroups: dict[str, str] | None = None,
     ) -> None:
+        """`links` is each pid's /proc/<pid>/exe text, `cgroups` its /proc/<pid>/cgroup; without `links` a name printed as a path is that process's executable."""
+        rows = (line.split(", ", 1) for line in apps.splitlines() if ", " in line)
+        self._links = {p: n for p, n in rows if "/" in n} if links is None else links
         self.http_calls: list[tuple[str, float]] = []
         self._http = http
         self.runner = RecordingRunner(
@@ -60,10 +65,21 @@ class Env:
         )
         self._plain_smi_code = plain_smi_code
         files = {MODULE_VERSION_FILE: module, MEMINFO: meminfo}
-        self.host = Host(run=self._run, read_text=files.__getitem__, http_status=self._status)
+        files |= {Path(f"/proc/{pid}/cgroup"): text for pid, text in (cgroups or {}).items()}
+
+        def read(path: Path) -> str:
+            if path in files:
+                return files[path]
+            raise FileNotFoundError(path)
+
+        self.host = Host(run=self._run, read_text=read, http_status=self._status)
 
     def _run(self, argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
-        """The runner, except that a plain `nvidia-smi` call exits `plain_smi_code` when one is set."""
+        """The runner, except for `readlink` (the pid's link) and a plain `nvidia-smi` call, which exits `plain_smi_code` when one is set."""
+        if argv[0] == "readlink":
+            self.runner.calls.append(list(argv))
+            link = self._links.get(argv[-1].split("/")[2])
+            return RecordingRunner.ok("", 1) if link is None else RecordingRunner.ok(link + "\n")
         if list(argv) == ["nvidia-smi"] and self._plain_smi_code is not None:
             self.runner.calls.append(list(argv))
             return RecordingRunner.ok("", self._plain_smi_code)
@@ -120,89 +136,68 @@ def test_cosmic_monitor_and_llama_server_are_not_foreign() -> None:
     assert GPU_ALLOWLIST >= {"/usr/bin/cosmic-monitor", "/usr/local/lib/ollama/llama-server"}
 
 
-def test_a_bare_name_is_resolved_through_proc_exe() -> None:
-    env = Env(apps="6773, cosmic-monitor\n5678, /usr/local/lib/ollama/llama-server\n")
-    env.runner.results["readlink"] = RecordingRunner.ok("/usr/bin/cosmic-monitor\n")
+def test_every_process_is_judged_by_its_executable_link_not_its_printed_name() -> None:
+    server = "/usr/local/lib/ollama/llama-server"
+    env = Env(
+        apps=f"6773, cosmic-monitor\n5678, {server}\n",
+        links={"6773": "/usr/bin/cosmic-monitor", "5678": server},
+    )
     assert foreign_gpu_process(env.host) is None
     assert [c for c in env.runner.calls if c[0] == "readlink"] == [
-        ["readlink", "-e", "/proc/6773/exe"]
+        ["readlink", "/proc/6773/exe"],
+        ["readlink", "/proc/5678/exe"],
     ]
 
 
-def test_a_bare_name_resolving_off_the_allowlist_is_foreign_by_its_path() -> None:
-    env = Env(apps="42, cosmic-monitor\n")
-    env.runner.results["readlink"] = RecordingRunner.ok("/tmp/cosmic-monitor\n")
+@pytest.mark.parametrize("name", ["cosmic-monitor", "/usr/bin/cosmic-monitor"])
+def test_an_allowed_program_replaced_on_disk_while_it_runs_stays_allowed(name: str) -> None:
+    link = "/usr/bin/cosmic-monitor (deleted)"
+    assert foreign_gpu_process(Env(apps=f"42, {name}\n", links={"42": link}).host) is None
+    other = Env(apps=f"42, {name}\n", links={"42": "/tmp/cosmic-monitor (deleted)"})
+    assert foreign_gpu_process(other.host) == "/tmp/cosmic-monitor"
+
+
+@pytest.mark.parametrize("name", ["cosmic-monitor", "/usr/bin/cosmic-monitor"])
+def test_an_allowlisted_name_on_another_executable_is_foreign_by_its_path(name: str) -> None:
+    env = Env(apps=f"42, {name}\n", links={"42": "/tmp/cosmic-monitor"})
     assert foreign_gpu_process(env.host) == "/tmp/cosmic-monitor"
 
 
-def test_a_bare_name_that_does_not_resolve_stays_foreign() -> None:
-    env = Env(apps="42, cosmic-monitor\n")
-    env.runner.results["readlink"] = RecordingRunner.ok("", 1)
-    assert foreign_gpu_process(env.host) == "cosmic-monitor"
-    garbled = Env(apps="n/a, cosmic-monitor\n")
-    assert foreign_gpu_process(garbled.host) == "cosmic-monitor"
+@pytest.mark.parametrize("name", ["cosmic-monitor", "/usr/bin/cosmic-monitor"])
+def test_a_process_whose_executable_cannot_be_read_is_foreign(name: str) -> None:
+    assert foreign_gpu_process(Env(apps=f"42, {name}\n", links={}).host) == name
+    garbled = Env(apps=f"n/a, {name}\n")
+    assert foreign_gpu_process(garbled.host) == name
     assert [c for c in garbled.runner.calls if c[0] == "readlink"] == []
 
 
-def test_a_path_from_nvidia_smi_is_used_as_given() -> None:
-    env = Env()
-    assert foreign_gpu_process(env.host) is None
-    assert [c for c in env.runner.calls if c[0] == "readlink"] == []
-
-
 SUNSHINE_CGROUP = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-dev.lizardbyte.app.Sunshine.service\n"
+SUNSHINE = "/app/bin/sunshine"
 
 
-def _unreadable_exe_host(
-    apps: str, cgroups: dict[str, str], links: dict[str, str] | None = None
-) -> Host:
-    """`readlink -e` fails for every pid (the Flatpak case); plain `readlink` gives `links[pid]`."""
-    env = Env(apps=apps)
-    env.runner.results["readlink"] = RecordingRunner.ok("", 1)
-    files = {MODULE_VERSION_FILE: "580.178.04\n", MEMINFO: MEM_OK}
-    files |= {Path(f"/proc/{pid}/cgroup"): text for pid, text in cgroups.items()}
-    links = {"77": "/app/bin/sunshine"} if links is None else links
-
-    def run(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
-        if list(argv[:1]) == ["readlink"] and len(argv) == 2:
-            env.runner.calls.append(list(argv))
-            pid = argv[1].split("/")[2]
-            return (
-                RecordingRunner.ok(links[pid] + "\n") if pid in links else RecordingRunner.ok("", 1)
-            )
-        return env.runner(argv)
-
-    def read(path: Path) -> str:
-        if path in files:
-            return files[path]
-        raise FileNotFoundError(path)
-
-    return Host(run=run, read_text=read, http_status=env.host.http_status)
+def _in_unit(apps: str, cgroups: dict[str, str], link: str = SUNSHINE) -> Host:
+    """The host where every listed pid runs `link` in its cgroup."""
+    pids = [line.split(",")[0] for line in apps.splitlines()]
+    return Env(apps=apps, links=dict.fromkeys(pids, link), cgroups=cgroups).host
 
 
 def test_sunshine_in_its_own_unit_is_not_foreign() -> None:
-    assert ("sunshine", "app-dev.lizardbyte.app.Sunshine.service", "/app/bin/sunshine") in (
-        GPU_UNIT_ALLOWLIST
-    )
-    assert (
-        foreign_gpu_process(_unreadable_exe_host("77, sunshine\n", {"77": SUNSHINE_CGROUP})) is None
-    )
+    assert ("sunshine", "app-dev.lizardbyte.app.Sunshine.service", SUNSHINE) in GPU_UNIT_ALLOWLIST
+    assert foreign_gpu_process(_in_unit("77, sunshine\n", {"77": SUNSHINE_CGROUP})) is None
 
 
 def test_sunshine_elsewhere_or_a_game_in_its_unit_is_foreign() -> None:
     other = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-other.service\n"
-    assert foreign_gpu_process(_unreadable_exe_host("77, sunshine\n", {"77": other})) == "sunshine"
-    assert (
-        foreign_gpu_process(_unreadable_exe_host("78, game\n", {"78": SUNSHINE_CGROUP})) == "game"
-    )
-    assert foreign_gpu_process(_unreadable_exe_host("77, sunshine\n", {})) == "sunshine"
+    assert foreign_gpu_process(_in_unit("77, sunshine\n", {"77": other})) == SUNSHINE
+    assert foreign_gpu_process(_in_unit("78, game\n", {"78": SUNSHINE_CGROUP})) == SUNSHINE
+    assert foreign_gpu_process(_in_unit("77, sunshine\n", {})) == SUNSHINE
 
 
 def test_a_sunshine_named_process_in_its_unit_with_another_executable_is_foreign() -> None:
     cg = {"77": SUNSHINE_CGROUP}
-    other = _unreadable_exe_host("77, sunshine\n", cg, links={"77": "/tmp/sunshine"})
-    assert foreign_gpu_process(other) == "sunshine"
-    assert foreign_gpu_process(_unreadable_exe_host("77, sunshine\n", cg, links={})) == "sunshine"
+    assert foreign_gpu_process(_in_unit("77, sunshine\n", cg, "/tmp/sunshine")) == "/tmp/sunshine"
+    unreadable = Env(apps="77, sunshine\n", links={}, cgroups=cg)
+    assert foreign_gpu_process(unreadable.host) == "sunshine"
 
 
 @pytest.mark.parametrize(
@@ -215,7 +210,7 @@ def test_a_sunshine_named_process_in_its_unit_with_another_executable_is_foreign
 )
 def test_the_sunshine_unit_must_match_its_name_exactly(unit: str) -> None:
     cgroup = f"0::/user.slice/user-1000.slice/user@1000.service/app.slice/{unit}\n"
-    assert foreign_gpu_process(_unreadable_exe_host("77, sunshine\n", {"77": cgroup})) == "sunshine"
+    assert foreign_gpu_process(_in_unit("77, sunshine\n", {"77": cgroup})) == SUNSHINE
 
 
 def test_foreign_gpu_process_is_an_idle_reason() -> None:
@@ -289,7 +284,7 @@ def test_a_meminfo_that_cannot_be_read_is_low_memory_not_an_error() -> None:
             raise PermissionError(path)
         return env.host.read_text(path)
 
-    unreadable = Host(run=env.runner, read_text=read_text, http_status=env.host.http_status)
+    unreadable = Host(run=env.host.run, read_text=read_text, http_status=env.host.http_status)
     assert host_idle_reason(unreadable) == "low-memory"
 
 

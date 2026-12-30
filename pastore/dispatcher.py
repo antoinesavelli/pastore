@@ -42,7 +42,13 @@ from pastore.spec import (
     idle_reason,
 )
 from pastore.state import DispatcherLock, JobRow, RunRow, State, StatePaths, open_state
-from pastore.tick_bound import TICK_BOUND_S, CriticalSections, TickOverrun, bounded
+from pastore.tick_bound import (
+    TICK_BOUND_S,
+    WATCH_BOUND_S,
+    CriticalSections,
+    TickOverrun,
+    bounded,
+)
 
 STARVED_AFTER = timedelta(hours=24)
 TICK_S = 30.0
@@ -137,7 +143,12 @@ class Dispatcher(CriticalSections):
             for row in self.state.executor_runs(now - workload_watch.KEEP_AFTER_END)
         ]
         reader = workload_watch.journal_reader(self.deps.host.run)
-        found = workload_watch.watch(config, now, spans, reader)
+        try:
+            with bounded(WATCH_BOUND_S):
+                found = workload_watch.watch(config, now, spans, reader)
+        except TickOverrun:
+            self.state.set_workload_watch(f"unreadable: over {WATCH_BOUND_S:g} s")
+            return
         self.state.set_workload_watch(found.status)
         for overlap in found.overlaps:
             if not self.state.has_event("workload-overlap", overlap.key()):
@@ -229,7 +240,9 @@ class Dispatcher(CriticalSections):
         oom = failed and not timed_out and oom_killed(self.deps.host.run, active)
         lost = None
         if failed and not oom:
-            lost = outage_reason(active, policy, self.deps.http_json, self.deps.ollama_url)
+            lost = outage_reason(
+                active, policy, self.deps.http_json, self.deps.ollama_url, self.deps.host.run
+            )
         if lost is None:
             self._finish(active, now, code, timed_out, oom)
         else:
@@ -361,12 +374,12 @@ class Dispatcher(CriticalSections):
         return host_idle_reason(self.deps.host, self.deps.ollama_url)
 
     def _read_hosts(self, policy: Policy, ready: list[Unit]) -> list[HostState]:
-        """Every policy host's facts for the ready units' models and the held ones; refreshes `loaded_seen`."""
+        """Every policy host's facts for the ready units' models and the held ones; `loaded_seen` keeps the size of a model loaded at the host's own context."""
         wanted = [model for _, model in ready] + [a.model for a in self.active.values()]
         states = [read_host(host, self.deps.http_json, wanted) for host in policy.hosts.values()]
         for state in states:
-            for model, size in state.loaded.items():
-                self.loaded_seen[(state.host.name, model)] = size
+            for model in state.at_context:
+                self.loaded_seen[(state.host.name, model)] = state.loaded[model]
         return states
 
     def _loads(self, states: list[HostState]) -> list[HostLoad]:
@@ -378,7 +391,7 @@ class Dispatcher(CriticalSections):
                     model: ModelFacts(
                         size,
                         _kv_per_slot(state, model),
-                        self.loaded_seen.get((state.host.name, model)),
+                        state.loaded.get(model, self.loaded_seen.get((state.host.name, model))),
                     )
                     for model, size in state.sizes.items()
                 },

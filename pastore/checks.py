@@ -103,37 +103,35 @@ def foreign_gpu_process(host: Host) -> str | None:
         pid, sep, name = line.partition(",")
         if not sep:
             raise CheckError(f"unparseable compute-apps line: {line!r}")
-        path = _exe_path(host, pid.strip(), name.strip())
-        if path not in GPU_ALLOWLIST and not _allowed_in_unit(host, pid.strip(), path):
-            return path
+        exe = _exe_path(host, pid.strip())
+        if exe not in GPU_ALLOWLIST and not _allowed_in_unit(host, pid.strip(), name.strip(), exe):
+            return exe or name.strip()
     return None
 
 
-def _exe_path(host: Host, pid: str, name: str) -> str:
-    """The path nvidia-smi gave, else /proc/<pid>/exe; a bare name that does not resolve stays bare (foreign)."""
-    if "/" in name or not pid.isdigit():
-        return name
-    link = host.run(["readlink", "-e", f"/proc/{pid}/exe"])
-    resolved = link.stdout.strip()
-    return resolved if link.returncode == 0 and resolved.startswith("/") else name
+def _exe_path(host: Host, pid: str) -> str | None:
+    """The text of the /proc/<pid>/exe link, without the mark the kernel adds once the file on disk was replaced; None when it cannot be read."""
+    if not pid.isdigit():
+        return None
+    link = host.run(["readlink", f"/proc/{pid}/exe"])
+    path = link.stdout.strip().removesuffix(" (deleted)")
+    return path if link.returncode == 0 and path.startswith("/") else None
 
 
-def _allowed_in_unit(host: Host, pid: str, name: str) -> bool:
+def _allowed_in_unit(host: Host, pid: str, name: str, exe: str | None) -> bool:
     """True when a bare `name` runs in the systemd unit GPU_UNIT_ALLOWLIST pairs it with (per
-    /proc/<pid>/cgroup) and its /proc/<pid>/exe link reads exactly the paired text."""
-    pairs = {(unit, link) for allowed, unit, link in GPU_UNIT_ALLOWLIST if allowed == name}
-    if not pairs or not pid.isdigit():
+    /proc/<pid>/cgroup) and `exe` is exactly the paired path."""
+    units_wanted = {
+        unit for allowed, unit, path in GPU_UNIT_ALLOWLIST if (allowed, path) == (name, exe)
+    }
+    if not units_wanted:
         return False
     try:
         cgroup = host.read_text(Path(f"/proc/{pid}/cgroup"))
     except OSError:
         return False
     units = {line.rsplit("/", 1)[-1] for line in cgroup.splitlines() if line.startswith("0::")}
-    if not any(unit in units for unit, _ in pairs):
-        return False
-    link = host.run(["readlink", f"/proc/{pid}/exe"])
-    text = link.stdout.strip()
-    return link.returncode == 0 and any(unit in units and text == want for unit, want in pairs)
+    return bool(units & units_wanted)
 
 
 def mem_available_bytes(host: Host) -> int:

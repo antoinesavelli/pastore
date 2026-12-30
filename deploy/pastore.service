@@ -13,6 +13,10 @@ WorkingDirectory=%h/pastore
 ExecStart=%h/pastore/.venv/bin/python -m pastore start
 Restart=on-failure
 RestartSec=60
+# Readers and ready checks run in this unit (jobs do not): one killed for memory fails alone, the dispatcher goes on.
+MemoryMax=2G
+MemorySwapMax=0
+OOMPolicy=continue
 
 [Install]
 WantedBy=default.target

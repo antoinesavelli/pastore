@@ -8,7 +8,7 @@ front door (`pastore-gateway.service`, `:11434`) are user services on the workst
 (`pastore-executor-link.service`) reaches the second Ollama host. It is a single-user tool. The real `policy.yaml` is
 private and gitignored; `policy.example.yaml` is the placeholder the repo ships.
 
-**Tests.** About 1,800 tests (1,786 on 2026-12-30), all against fakes: no test touches a real GPU, a real Ollama
+**Tests.** About 1,800 tests (1,809 on 2026-12-30), all against fakes: no test touches a real GPU, a real Ollama
 or real systemd. ruff, `ruff format --check` and `mypy --strict` are clean. v5 was built in units by AI coding agents,
 each unit checked by a separate fresh reviewer against the tests and checks; the owner decides what is listed.
 
@@ -23,7 +23,7 @@ each unit checked by a separate fresh reviewer against the tests and checks; the
 | 5a Interruption tests (R34) and the foreign-workload watch (R35) | Done |
 | 5 Consumers, listing and activation (R29) | Done |
 | 6, 6b Review and fix rounds with fresh reviewers; hardening from the owner's answers (D-050, D-052) | Done |
-| 7 Audit | Run 2026-12-29; the fixes that reverse no decision are in D-068, the rest wait for the owner |
+| 7 Audit | Run 2026-12-29; fixes in D-068 and D-069; the kill-line reviews wait for the owner |
 | 8 Soak and close | Remaining |
 
 ## Open items
@@ -37,6 +37,8 @@ each unit checked by a separate fresh reviewer against the tests and checks; the
   through the soak (D-047, D-050 (2)); `pastore add` drops comments from `policy.yaml` (`render_policy` writes
   canonical text).
 - R11 reads compute processes only, so graphics-only GPU users (most games) never hold batch; whether to watch them
-  too is the owner's call. `readlink -e` checks that a resolved path exists on the host, not that it is the same
-  file: a container's `/usr/local/bin/ollama` would pass; comparing device and inode would close it (D-058).
+  too is the owner's call. The check reads the text of a process's executable link, which does not say in whose
+  mount namespace the path lies: a container's `/usr/local/bin/ollama` would pass; comparing device and inode would
+  close it (D-058, D-069).
+- The reviews kill lines 2 and 4 ask for, check 13 and a repeat of check 12 have no recorded result.
 - The contract test has no scenario that reaches the reader (D-060 was found on a live run).

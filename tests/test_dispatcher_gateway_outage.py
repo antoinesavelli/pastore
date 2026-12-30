@@ -18,7 +18,19 @@ from pastore.policy import PolicyCache
 from pastore.run_end import MAX_ATTEMPTS, gateway_outage
 from pastore.spec import Ready
 from pastore.state import RunRow
-from tests.test_dispatcher import EX_URL, GIB, MODEL, T0, FakeNet, Rig, fleet_rig, net_of, task
+from tests.fakes import RecordingRunner
+from tests.test_dispatcher import (
+    EX_URL,
+    EXECUTOR,
+    GIB,
+    MODEL,
+    T0,
+    FakeNet,
+    Rig,
+    fleet_rig,
+    net_of,
+    task,
+)
 
 STATUS_URL = "http://127.0.0.1:11434/pastore/status"
 KILLED_BY_STOP = -15
@@ -379,3 +391,37 @@ def test_the_status_page_is_read_by_one_get_with_the_probe_timeout() -> None:
 
     assert gateway_outage(get, STATUS_URL, T0) is True
     assert calls == [(STATUS_URL, None, PROBE_TIMEOUT_S)] and PROBE_TIMEOUT_S == 2.0
+
+
+@pytest.mark.parametrize(
+    ("offset_s", "returncode", "charged"),
+    [(10, 0, False), (0, 0, True), (-3600, 0, True), (10, 1, True), (None, 0, True)],
+)
+def test_a_run_whose_executor_link_restarted_during_it_is_not_charged(
+    tmp_path: Path, offset_s: int | None, returncode: int, charged: bool
+) -> None:
+    """The link is back before the run's end is seen, so the host's own probe finds nothing wrong (D-069)."""
+    net = net_of({}, {MODEL: GIB})
+    rig = fleet_rig(tmp_path, net, ["c/a"])
+    rig.next_codes = [1]
+    rig.tick()
+    [run] = rig.state.runs_with_status("running")
+    assert run.host == EXECUTOR
+    runner = rig.deps.host.run
+    assert isinstance(runner, RecordingRunner)
+    value = "" if offset_s is None else f"@{int(T0.timestamp()) + offset_s}"
+    runner.results["systemctl"] = RecordingRunner.ok(
+        f"ExecMainStartTimestamp={value}\n", returncode
+    )
+    rig.paths.stop_file.write_text("")
+    rig.clock.advance(30)
+    rig.tick()
+    row = rig.state.get_run(run.run_id)
+    job = rig.state.get_job("c/a", MODEL)
+    assert row is not None and job is not None
+    expected = ("failed", "", 1, 0) if charged else ("stopped", "executor-down", 0, 1)
+    assert (row.status, row.detail, job.attempts, job.crash_streak) == expected
+    assert [c for c in runner.calls if c[0] == "systemctl"] == [
+        ["systemctl", "--user", "show", "pastore-executor-link.service"]
+        + ["--property=ExecMainStartTimestamp", "--timestamp=unix"]
+    ]

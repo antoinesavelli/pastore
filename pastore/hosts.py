@@ -41,6 +41,7 @@ class HostState:
     resident: Mapping[str, int]
     loaded: Mapping[str, int] = field(default_factory=dict)
     kv: Mapping[str, KvShape | None] = field(default_factory=dict)
+    at_context: frozenset[str] = frozenset()  # the loaded models whose context is the host's own
 
 
 def _fetch(url: str, body: Mapping[str, object] | None, timeout_s: float) -> bytes:
@@ -108,6 +109,9 @@ def _entry(
                 f"{host.name}: {path} lists {name!r} without a non-negative integer {key}"
             )
         values[key] = value
+    context = _plain_int(entry.get("context_length"))  # only /api/ps has it
+    if context is not None:
+        values["context_length"] = context
     return canonical_model(name), values
 
 
@@ -132,12 +136,13 @@ def model_sizes(host: Host, get: HttpJson) -> dict[str, int]:
     return {name: values["size"] for name, values in rows.items()}
 
 
-def ps_sizes(host: Host, get: HttpJson) -> tuple[dict[str, int], dict[str, int]]:
-    """/api/ps as (canonical name -> size_vram bytes, canonical name -> size bytes), from one request."""
+def ps_sizes(host: Host, get: HttpJson) -> tuple[dict[str, int], dict[str, int], frozenset[str]]:
+    """/api/ps as (canonical name -> size_vram bytes, canonical name -> size bytes, the names loaded at the host's `context`), from one request."""
     rows = _listing(host, get, "/api/ps", ("size_vram", "size"))
     return (
         {name: values["size_vram"] for name, values in rows.items()},
         {name: values["size"] for name, values in rows.items()},
+        frozenset(n for n, values in rows.items() if values.get("context_length") == host.context),
     )
 
 
@@ -183,9 +188,9 @@ def read_host(host: Host, get: HttpJson, models: Collection[str]) -> HostState:
             return HostState(host, down, {}, {})
     try:
         sizes = model_sizes(host, get)
-        resident, loaded = ps_sizes(host, get)
+        resident, loaded, at_context = ps_sizes(host, get)
         names = dict.fromkeys(canonical_model(model) for model in models)
         kv = {name: kv_shape(host, name, get) for name in names if name in sizes}
     except (OSError, ValueError, HostError):
         return HostState(host, idle_reason("ollama-down" if local else "executor-down"), {}, {})
-    return HostState(host, None, sizes, resident, loaded, kv)
+    return HostState(host, None, sizes, resident, loaded, kv, at_context)

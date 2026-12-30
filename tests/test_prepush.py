@@ -117,3 +117,28 @@ def test_a_check_that_cannot_run_blocks(repo: Path) -> None:
 def test_deleting_a_remote_branch_scans_nothing(repo: Path) -> None:
     _commit(repo, f"{DISK}/x\n")
     assert _push(repo, "0" * 40) == 0 and not (repo.parent / "ran").exists()
+
+
+def test_a_file_path_that_holds_the_disk_blocks_even_after_removal(repo: Path) -> None:
+    folder = repo / f"copy{DISK}"
+    folder.mkdir(parents=True)
+    _commit(repo, "a\n", name=f"copy{DISK}/f.txt")
+    (folder / "f.txt").unlink()
+    assert _push(repo, _commit(repo, "clean\n")) == 1
+
+
+@pytest.mark.parametrize("name", ["f.txt", 'a"b', "a\tb", "a\\b", "a\nb"])
+def test_a_path_from_the_repository_root_counts_as_the_disk(repo: Path, name: str) -> None:
+    (repo / DISK.lstrip("/")).mkdir(parents=True)
+    assert _push(repo, _commit(repo, "a\n", name=f"{DISK.lstrip('/')}/{name}")) == 1
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_an_annotated_tag_whose_message_names_the_disk_blocks(repo: Path, nested: bool) -> None:
+    _commit(repo, "a\n")
+    _git(repo, "tag", "-am", f"built on {DISK}", "bad")
+    if nested:
+        _git(repo, "tag", "-am", "clean", "outer", "bad")
+    _git(repo, "tag", "-am", "clean", "good")
+    assert _push(repo, _git(repo, "rev-parse", "outer" if nested else "bad")) == 1
+    assert _push(repo, _git(repo, "rev-parse", "good")) == 0

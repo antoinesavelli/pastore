@@ -198,7 +198,7 @@ class Fleet:
     def run(self, argv: Sequence[str]) -> CompletedProcess[str]:
         """The host.run stub: canned driver answers, and a scope stop SIGKILLs that run's real job group."""
         self.calls.append(list(argv))
-        if argv[0] in ("dpkg-query", "nvidia-smi"):
+        if argv[0] in ("dpkg-query", "nvidia-smi", "readlink"):
             return self.canned.run(argv)
         if list(argv[:3]) == ["systemctl", "--user", "stop"]:
             job = self.jobs[argv[3].removeprefix("pastore-").removesuffix(".scope")]
