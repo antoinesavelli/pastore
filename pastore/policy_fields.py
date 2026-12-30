@@ -1,4 +1,4 @@
-"""Field validators and YAML scalar quoting shared by the policy parser and the watch parser.
+"""Field validators and YAML scalar quoting shared by the policy and watch parsers; the alias-refusing loader and crafted-input errors shared with the manifest loader.
 
 Depends on: PyYAML and stdlib only.
 """
@@ -9,6 +9,21 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 import yaml
+from yaml.composer import ComposerError
+
+# What PyYAML's constructors and the validators' own messages raise on crafted input: nested too deep, an int over
+# 4300 digits, a bad explicit tag. None of it may stall the dispatcher's tick or stop the gateway from starting.
+CRAFTED = (RecursionError, ValueError, TypeError, KeyError, AttributeError, IndexError)
+
+
+class NoAliasLoader(yaml.SafeLoader):
+    """SafeLoader that refuses aliases: a few hundred bytes of nested ones expand to gigabytes. Anchors alone still parse."""
+
+    def compose_node(self, parent: yaml.Node | None, index: Any) -> yaml.Node | None:
+        event = self.peek_event()  # type: ignore[no-untyped-call]  # types-PyYAML leaves the parser untyped
+        if isinstance(event, yaml.AliasEvent):
+            raise ComposerError(None, None, "aliases are not allowed", event.start_mark)
+        return super().compose_node(parent, index)
 
 
 def check_fields(
