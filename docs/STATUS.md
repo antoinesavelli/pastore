@@ -23,7 +23,7 @@ each unit checked by a separate fresh reviewer against the tests and checks; the
 | 5a Interruption tests (R34) and the foreign-workload watch (R35) | Done |
 | 5 Consumers, listing and activation (R29) | Done |
 | 6, 6b Review and fix rounds with fresh reviewers; hardening from the owner's answers (D-050, D-052) | Done |
-| 7 Audit | Run 2026-12-29; fixes in D-068 and D-069; the kill-line reviews wait for the owner |
+| 7 Audit | Run 2026-12-29; fixes in D-068 and D-069 |
 | 8 Soak and close | Remaining |
 
 ## Open items
@@ -40,5 +40,6 @@ each unit checked by a separate fresh reviewer against the tests and checks; the
   too is the owner's call. The check reads the text of a process's executable link, which does not say in whose
   mount namespace the path lies: a container's `/usr/local/bin/ollama` would pass; comparing device and inode would
   close it (D-058, D-069).
-- The reviews kill lines 2 and 4 ask for, check 13 and a repeat of check 12 have no recorded result.
+- Check 13 has no recorded result, and check 12 is to be repeated once the watched workload is up, so kill line 1 is
+  unread; the reviews for kill lines 2 and 4 are waived (D-070).
 - The contract test has no scenario that reaches the reader (D-060 was found on a live run).
