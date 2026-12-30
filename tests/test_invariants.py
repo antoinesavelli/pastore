@@ -22,6 +22,8 @@ CLOCK_CALLS = {
 }
 CLOCK_ALLOWED = {"cli.py"}
 SSH_COMMAND = re.compile(r"^(\S*/)?ssh(\s|$)")
+SUDO_WORD = re.compile(r"(^|[\s;&|(`])(\S*/)?(sudo|pkexec)(\s|$)")
+SYSTEM_CALL = re.compile(r"^(\S*/)?(systemctl|systemd-run)(\s|$)")
 
 
 def _sources() -> list[Path]:
@@ -37,15 +39,27 @@ def _all_sources() -> list[Path]:
     return files
 
 
+def _system_call(items: list[str]) -> bool:
+    """An argv item, or a shell string in one, that runs systemctl/systemd-run (any path) without --user."""
+    return any(
+        SYSTEM_CALL.match(item) and "--user" not in items and "--user" not in item.split()
+        for item in items
+    )
+
+
 def sudo_violations(name: str, text: str) -> list[str]:
-    """Literal sudo/pkexec strings, or a systemctl/systemd-run argv list without --user."""
+    """Literal sudo/pkexec strings, sudo/pkexec as a word in an argv item (path or shell string), or a systemctl/systemd-run argv without --user."""
     found = []
     for node in ast.walk(ast.parse(text)):
         if isinstance(node, ast.Constant) and node.value in {"sudo", "pkexec"}:
             found.append(f"{name}:{node.lineno}: {node.value!r}")
         if isinstance(node, ast.List | ast.Tuple):
-            items = [e.value for e in node.elts if isinstance(e, ast.Constant)]
-            if items and items[0] in {"systemctl", "systemd-run"} and "--user" not in items:
+            items = [
+                e.value
+                for e in node.elts
+                if isinstance(e, ast.Constant) and isinstance(e.value, str)
+            ]
+            if any(SUDO_WORD.search(item) for item in items) or _system_call(items):
                 found.append(f"{name}:{node.lineno}: {items}")
     return found
 
@@ -78,18 +92,32 @@ def ssh_violations(name: str, text: str) -> list[str]:
     ]
 
 
-def _owner(node: ast.expr) -> str | None:
+def _owner(node: ast.expr, aliases: dict[str, str]) -> str | None:
     if isinstance(node, ast.Name):
-        return node.id
+        return aliases.get(node.id, node.id)
     return node.attr if isinstance(node, ast.Attribute) else None
 
 
+def _aliases(tree: ast.Module) -> dict[str, str]:
+    """Each `as` name bound by an import, mapped to the name it stands for (`import time as _t`: `_t` is `time`)."""
+    return {
+        a.asname: a.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import | ast.ImportFrom)
+        for a in node.names
+        if a.asname
+    }
+
+
 def clock_violations(name: str, text: str) -> list[str]:
-    """Clock reads: datetime.now, datetime.datetime.now, time.time, or importing such a function directly."""
+    """Clock reads: datetime.now, datetime.datetime.now, time.time, through an import alias too, or importing such a function directly."""
     found = []
-    for node in ast.walk(ast.parse(text)):
-        if isinstance(node, ast.Attribute) and (_owner(node.value), node.attr) in CLOCK_CALLS:
-            found.append(f"{name}:{node.lineno}: {_owner(node.value)}.{node.attr}")
+    tree = ast.parse(text)
+    aliases = _aliases(tree)
+    for node in ast.walk(tree):
+        owner = _owner(node.value, aliases) if isinstance(node, ast.Attribute) else None
+        if isinstance(node, ast.Attribute) and (owner, node.attr) in CLOCK_CALLS:
+            found.append(f"{name}:{node.lineno}: {owner}.{node.attr}")
         if isinstance(node, ast.ImportFrom) and node.module in {"time", "datetime"}:
             found += [
                 f"{name}:{node.lineno}: from {node.module} import {a.name}"
@@ -109,6 +137,21 @@ def test_scanners_catch_violations() -> None:
     assert clock_violations("x.py", "t = datetime.datetime.now()")
     assert clock_violations("x.py", "from time import monotonic")
     assert sudo_violations("x.py", 'run(("sudo", "ls"))')
+    assert sudo_violations("x.py", 'run(["sh", "-c", "sudo -n systemctl stop x"])')
+    assert sudo_violations("x.py", 'run(["sh", "-c", "true && sudo ls"])')
+    assert sudo_violations("x.py", 'run(["/usr/bin/sudo", "ls"])')
+    assert sudo_violations("x.py", 'run(["/usr/bin/pkexec", "ls"])')
+    assert sudo_violations("x.py", 'run(["/usr/bin/systemctl", "stop", name])')
+    assert sudo_violations("x.py", 'run(["/usr/bin/systemd-run", "--scope", "x"])')
+    assert sudo_violations("x.py", 'run(["sh", "-c", "systemctl stop x"])')
+    assert not sudo_violations("x.py", 'run(["/usr/bin/systemctl", "--user", "stop", name])')
+    assert not sudo_violations("x.py", 'run(["sh", "-c", "systemctl --user stop x"])')
+    assert not sudo_violations("x.py", 'run(["echo", "pseudo", "sudoers"])')
+    assert clock_violations("x.py", "import time as _t\nx = _t.time()\n")
+    assert clock_violations("x.py", "from datetime import datetime as D\nx = D.now()\n")
+    assert clock_violations("x.py", "import datetime as dt\nx = dt.datetime.now()\n")
+    assert clock_violations("x.py", "from time import time as now\n")
+    assert not clock_violations("x.py", "import time as _t\nx = _t.sleep(1)\n")
     assert ssh_violations("x.py", 'run(["ssh", "second-host", "true"])')
     assert ssh_violations("x.py", 'run(("ssh", "second-host", "true"))')
     assert ssh_violations("x.py", 'run(["/usr/bin/ssh", "-L", "1:2:3", "h"])')
