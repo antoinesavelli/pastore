@@ -66,7 +66,7 @@ def test_refuses_a_v1_policy(tmp_path: Path, capsys: pytest.CaptureFixture[str])
 
 
 def test_serves_with_handler_cancellation(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The entry point runs the app with handler cancellation, which hang-up removal (check 7) relies on."""
+    """The entry point runs the app with handler cancellation, which hang-up removal (check 7) relies on, and a 1 s shutdown timeout (R34)."""
     seen: dict[str, Any] = {}
 
     def fake_run_app(app: web.Application, **kwargs: Any) -> None:
@@ -76,6 +76,7 @@ def test_serves_with_handler_cancellation(monkeypatch: pytest.MonkeyPatch) -> No
     assert entry.main(["--policy", str(EXAMPLE_POLICY), "--host", "127.0.0.1", "--port", "0"]) == 0
     assert isinstance(seen["app"], web.Application)
     assert (seen["host"], seen["port"], seen["handler_cancellation"]) == ("127.0.0.1", 0, True)
+    assert seen["shutdown_timeout"] == entry.SHUTDOWN_TIMEOUT_S == 1.0
 
 
 def test_unit_policy_argument_is_the_repo_policy_yaml() -> None:

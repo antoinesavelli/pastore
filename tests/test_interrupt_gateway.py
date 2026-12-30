@@ -1,4 +1,4 @@
-"""R34 "gateway killed mid-stream" (check 14): SIGKILL a real gateway with one stream in flight and one caller queued.
+"""R34 "gateway killed mid-stream" (check 14): SIGKILL or SIGTERM a real gateway with one stream in flight and one caller queued.
 
 Depends on: pastore.gateway run as a child process, tests.gateway_fakes (the fake Ollama child), the repo's policy.example.yaml, PyYAML and pytest; binds 127.0.0.1 port 0 only.
 """
@@ -26,6 +26,7 @@ READY_S = 10.0
 SOCKET_GUARD_S = 15.0
 SEEN_WITHIN_S = 2.0
 JOIN_AFTER_KILL_S = 5.0
+EXIT_AFTER_TERM_S = 4.0
 URL_PREFIX = "http://127.0.0.1:"
 UPSTREAM_LIFETIME_S = 90
 UPSTREAM_SCRIPT = f"""
@@ -251,6 +252,30 @@ def test_gateway_killed_mid_stream_fails_every_caller_at_once(rig: Rig) -> None:
     assert b"transfer-encoding: chunked" in head
     assert not bytes(streaming.received).endswith(b"0\r\n\r\n"), "the body ended cleanly"
     assert not queued.received
+    with pytest.raises(ConnectionRefusedError):
+        socket.create_connection(("127.0.0.1", rig.port), timeout=1.0).close()
+
+
+def test_gateway_stopped_mid_stream_exits_and_ends_every_caller_within_seconds(rig: Rig) -> None:
+    """R34: SIGTERM (a unit stop or restart) with a stream in flight and a caller queued exits within seconds, ends both callers unanswered, journals both as hang-ups, no traceback."""
+    gateway = rig.start_gateway()
+    rig.wait_ready(gateway)
+    streaming, queued = rig.occupy_the_slot_and_queue_one()
+
+    termed_at = time.monotonic()
+    os.kill(gateway.pid, signal.SIGTERM)
+    assert gateway.wait(timeout=EXIT_AFTER_TERM_S) == 0
+    _join_after_kill([streaming, queued], termed_at)
+
+    for caller in (streaming, queued):
+        assert caller.ended_at is not None, f"a caller was open {JOIN_AFTER_KILL_S} s after SIGTERM"
+        assert caller.outcome in {"eof", "reset"}, caller.outcome
+        assert caller.ended_at - termed_at < EXIT_AFTER_TERM_S
+    assert not bytes(streaming.received).endswith(b"0\r\n\r\n"), "the stream ended cleanly"
+    assert not queued.received
+    log = (rig.tmp_path / "gateway-0.log").read_text()
+    assert log.count("status=hangup") == 2, log
+    assert "Traceback" not in log
     with pytest.raises(ConnectionRefusedError):
         socket.create_connection(("127.0.0.1", rig.port), timeout=1.0).close()
 
