@@ -5,6 +5,7 @@ Depends on: pastore.gateway.server with the real queue, tests.gateway_fakes, aio
 
 import asyncio
 import gzip
+import inspect
 import json
 import logging
 import os
@@ -26,6 +27,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
 
+import pastore.gateway.queue as gateway_queue
 import pastore.gateway.server as server
 from pastore.gateway.attribution import Attribution
 from pastore.gateway.server import (
@@ -1725,6 +1727,11 @@ def test_a_request_with_no_host_header_is_served(tmp_path: Path) -> None:
         (f"127.0.0.1.{FOREIGN}", False),
         ("2130706433", False),
         ("host.docker.internal", False),
+        ("LOCALHOST.", True),
+        ("notlocalhost", False),
+        ("evil-localhost:11434", False),
+        ("a.localhost", False),
+        ("localhost.localhost", False),
     ],
 )
 def test_host_is_known(header: str, known: bool) -> None:
@@ -2098,3 +2105,19 @@ def test_a_slow_reader_that_keeps_taking_bytes_is_never_cut(tmp_path: Path) -> N
             writer.close()
 
     run(scenario())
+
+
+# --- the documented limits (R32, D-064, D-065) -----------------------------------------------------------------------
+
+
+def test_documented_limits_and_make_app_defaults() -> None:
+    """The body room is 256 MiB, a body must arrive within 60 s, a stalled client is cut after 60 s, a wait over 10 min is starved; `make_app` defaults to each."""
+    assert server.BODY_ROOM_BYTES == 256 * 1024 * 1024
+    assert server.REQUEST_READ_S == 60.0
+    assert server.CLIENT_STALL_S == 60.0
+    assert gateway_queue.STARVE_AFTER_S == 600.0
+    defaults = {name: p.default for name, p in inspect.signature(make_app).parameters.items()}
+    assert defaults["body_room_bytes"] == 256 * 1024 * 1024
+    assert defaults["request_read_s"] == 60.0
+    assert defaults["client_stall_s"] == 60.0
+    assert defaults["starve_after_s"] == 600.0
