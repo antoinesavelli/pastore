@@ -242,22 +242,26 @@ def _status(ctx: Ctx, _args: argparse.Namespace) -> int:
         _say_gateway(ctx)
         return 0
     up = _dispatcher_up(ctx)
+
+    def say(line: str) -> None:
+        _say(ctx, _oneline(line, OVERLAP_MAX_CHARS))  # D-045: stored text prints as one safe line
+
     with closing(open_state(ctx.paths, readonly=True)) as state:
         _say(ctx, f"dispatcher: {'up' if up else 'dispatcher-down'}")
-        _say(ctx, f"idle: {state.idle_reason() or 'none'}")
+        say(f"idle: {state.idle_reason() or 'none'}")
         for line in _tick_error_lines(state):
-            _say(ctx, line)
+            say(line)
         for line in _workload_lines(state):
             _say(ctx, line)
         try:
             jobs = load_policy(ctx.policy_path).jobs
         except PolicyError as exc:
-            _say(ctx, f"policy error: {exc}")
+            say(f"policy error: {exc}")
             return 1
         for pair in jobs:
-            _say(ctx, _pair_line(state, pair))
+            say(_pair_line(state, pair))
         for line in _run_lines(state):
-            _say(ctx, line)
+            say(line)
     _say_gateway(ctx)
     return 0
 
@@ -412,6 +416,7 @@ def _run_in(
             env=dict(env),
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=SUBPROCESS_TIMEOUT_S,
             check=False,
         )

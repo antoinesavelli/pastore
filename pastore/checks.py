@@ -3,6 +3,7 @@
 Depends on: pastore.spec (idle_reason); every host interaction goes through the injected `Host`.
 """
 
+import http.client
 import subprocess
 import urllib.error
 import urllib.request
@@ -42,9 +43,11 @@ class Host:
 
 
 def run_argv(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
-    """Run an argv list with a 30 s timeout; a timeout is exit 124 and a missing binary exit 127, never a raise."""
+    """Run an argv list with a 30 s timeout; a timeout is exit 124, a missing binary exit 127 and undecodable output replaced, never a raise."""
     try:
-        return subprocess.run(list(argv), capture_output=True, text=True, timeout=30, check=False)
+        return subprocess.run(
+            list(argv), capture_output=True, text=True, errors="replace", timeout=30, check=False
+        )
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(list(argv), 124, "", "timeout")
     except FileNotFoundError as exc:
@@ -57,6 +60,8 @@ def _http_status(url: str, timeout_s: float) -> int:
             return int(response.status)
     except urllib.error.HTTPError as err:
         return err.code
+    except http.client.HTTPException as exc:
+        raise OSError(f"{url}: {exc!r}") from exc
 
 
 def real_host() -> Host:

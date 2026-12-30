@@ -3,13 +3,18 @@
 Depends on: pastore.checks, tests.fakes (RecordingRunner).
 """
 
+import socket
 import subprocess
-from collections.abc import Sequence
+import sys
+import threading
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 import pytest
 
+from pastore import checks
 from pastore.checks import (
+    DRIVER_PACKAGE,
     GPU_ALLOWLIST,
     GPU_UNIT_ALLOWLIST,
     MEMINFO,
@@ -22,6 +27,7 @@ from pastore.checks import (
     host_idle_reason,
     mem_available_bytes,
     ollama_ok,
+    real_host,
     run_argv,
     stopped,
 )
@@ -42,6 +48,7 @@ class Env:
         apps: str = GOOD_APPS,
         meminfo: str = MEM_OK,
         http: int | OSError = 200,
+        plain_smi_code: int | None = None,
     ) -> None:
         self.http_calls: list[tuple[str, float]] = []
         self._http = http
@@ -51,8 +58,16 @@ class Env:
                 "nvidia-smi": RecordingRunner.ok(apps, smi_code),
             }
         )
+        self._plain_smi_code = plain_smi_code
         files = {MODULE_VERSION_FILE: module, MEMINFO: meminfo}
-        self.host = Host(run=self.runner, read_text=files.__getitem__, http_status=self._status)
+        self.host = Host(run=self._run, read_text=files.__getitem__, http_status=self._status)
+
+    def _run(self, argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        """The runner, except that a plain `nvidia-smi` call exits `plain_smi_code` when one is set."""
+        if list(argv) == ["nvidia-smi"] and self._plain_smi_code is not None:
+            self.runner.calls.append(list(argv))
+            return RecordingRunner.ok("", self._plain_smi_code)
+        return self.runner(argv)
 
     def _status(self, url: str, timeout_s: float) -> int:
         self.http_calls.append((url, timeout_s))
@@ -67,6 +82,10 @@ def test_invariant_driver_mismatch_refuses_dispatch() -> None:
 
     smi_down = Env(smi_code=1)
     assert host_idle_reason(smi_down.host) == "driver-mismatch"
+
+    plain_smi_down = Env(plain_smi_code=1)
+    assert host_idle_reason(plain_smi_down.host) == "driver-mismatch"
+    assert not driver_ok(plain_smi_down.host)
 
     assert host_idle_reason(Env().host) is None
 
@@ -186,6 +205,19 @@ def test_a_sunshine_named_process_in_its_unit_with_another_executable_is_foreign
     assert foreign_gpu_process(_unreadable_exe_host("77, sunshine\n", cg, links={})) == "sunshine"
 
 
+@pytest.mark.parametrize(
+    "unit",
+    [
+        "app-dev.lizardbyte.app.Sunshine.service.evil",
+        "evil-app-dev.lizardbyte.app.Sunshine.service",
+        "app-dev.lizardbyte.app.Sunshine",
+    ],
+)
+def test_the_sunshine_unit_must_match_its_name_exactly(unit: str) -> None:
+    cgroup = f"0::/user.slice/user-1000.slice/user@1000.service/app.slice/{unit}\n"
+    assert foreign_gpu_process(_unreadable_exe_host("77, sunshine\n", {"77": cgroup})) == "sunshine"
+
+
 def test_foreign_gpu_process_is_an_idle_reason() -> None:
     apps = GOOD_APPS + "999, /some/path\n"
     assert host_idle_reason(Env(apps=apps).host) == "gpu-foreign:/some/path"
@@ -263,3 +295,70 @@ def test_a_meminfo_that_cannot_be_read_is_low_memory_not_an_error() -> None:
 
 def test_run_argv_turns_a_missing_binary_into_exit_127(tmp_path: Path) -> None:
     assert run_argv([str(tmp_path / "missing")]).returncode == 127
+
+
+BAD_BYTES = (
+    sys.executable,
+    "-c",
+    "import sys; sys.stdout.buffer.write(b'caf\\xe9'); sys.stderr.buffer.write(b'\\xff')",
+)
+
+
+def test_run_argv_never_raises_on_output_that_is_not_utf8() -> None:
+    result = run_argv(BAD_BYTES)
+    assert result.returncode == 0 and result.stdout.startswith("caf")
+    assert result.stderr != ""
+
+
+def test_run_argv_times_out_at_30_s_as_exit_124(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, object] = {}
+
+    def fake_run(argv: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        seen.update(kw)
+        raise subprocess.TimeoutExpired(argv, 30)
+
+    monkeypatch.setattr(checks.subprocess, "run", fake_run)
+    assert run_argv(["anything"]).returncode == 124
+    assert seen["timeout"] == 30
+
+
+def test_documented_check_numbers_are_the_literal_values() -> None:
+    assert MIN_AVAILABLE_BYTES == 15 * 1024**3 == 16106127360
+    assert DRIVER_PACKAGE == "libnvidia-compute-580"
+
+
+@pytest.fixture
+def garbage_server() -> Iterator[str]:
+    """A local port that answers any request with a line that is not HTTP (as an ssh daemon would)."""
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(8)
+    port = server.getsockname()[1]
+    assert port not in (11434, 11435, 11436)
+
+    def serve() -> None:
+        while True:
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            with conn:
+                conn.recv(4096)
+                conn.sendall(b"SSH-2.0-OpenSSH_9.6\r\n")
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{port}"
+    server.close()
+    thread.join(5)
+
+
+def test_an_endpoint_that_answers_something_other_than_http_is_ollama_down(
+    garbage_server: str,
+) -> None:
+    assert ollama_ok(real_host(), garbage_server) is False
+    env = Env()
+    mixed = Host(
+        run=env.host.run, read_text=env.host.read_text, http_status=real_host().http_status
+    )
+    assert host_idle_reason(mixed, garbage_server) == "ollama-down"
