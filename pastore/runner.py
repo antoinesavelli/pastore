@@ -19,6 +19,7 @@ _RUN_STAMP = re.compile(r"^(\d{8}T\d{6})-")
 RUN_DIR_MAX_AGE = timedelta(days=30)
 SCOPE_MARGIN_S = 120
 Runner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
+Which = Callable[[str], str | None]
 
 
 class PopenLike(Protocol):
@@ -101,9 +102,14 @@ def job_env(
     return env
 
 
-def scope_argv(run_id: str, argv: Sequence[str], timeout_s: int) -> list[str]:
-    """Wrap argv in a transient user scope inside heavy-jobs.slice; the dispatcher stops it at timeout_s, and systemd does SCOPE_MARGIN_S later should pastore have died (D-067)."""
-    return [
+def scope_argv(
+    run_id: str, argv: Sequence[str], timeout_s: int, which: Which = shutil.which
+) -> list[str]:
+    """Wrap argv in a transient user scope inside heavy-jobs.slice; the dispatcher stops it at timeout_s, and systemd does SCOPE_MARGIN_S later should pastore have died (D-067).
+
+    systemd-run is resolved on pastore's own PATH, never the job's, so a manifest PATH cannot pick the wrapper.
+    """
+    wrapped = [
         "systemd-run",
         "--user",
         "--scope",
@@ -117,6 +123,10 @@ def scope_argv(run_id: str, argv: Sequence[str], timeout_s: int) -> list[str]:
         "--",
         *argv,
     ]
+    exe = which(wrapped[0])
+    if exe is None:
+        raise FileNotFoundError(f"{wrapped[0]} is not on pastore's PATH")
+    return [exe, *wrapped[1:]]
 
 
 class RunHandle:
