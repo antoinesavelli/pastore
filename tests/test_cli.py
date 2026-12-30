@@ -8,6 +8,7 @@ import io
 import json
 import os
 import stat
+import subprocess
 import sys
 import urllib.error
 from collections.abc import Callable, Mapping
@@ -23,7 +24,7 @@ from pastore.dispatcher import Deps
 from pastore.manifest import load_manifest
 from pastore.policy import load_policy
 from pastore.spec import Pair
-from pastore.state import DispatcherLock, JobRow, RunRow, default_paths, open_state
+from pastore.state import DispatcherLock, JobRow, LockHeld, RunRow, default_paths, open_state
 from tests.fakes import FakeClock
 from tests.test_dispatcher import Rig
 from tests.test_dispatcher import task as dispatcher_task
@@ -1012,3 +1013,95 @@ def test_start_gives_the_dispatcher_the_gateway_url_and_the_real_http_json(
     assert seen["deps"].ollama_url == "http://127.0.0.1:11434"
     assert seen["deps"].http_json is hosts.http_json
     assert env.gateway.calls == []
+
+
+FORGED = "\x1b[2J\ndispatcher: up"
+
+
+def test_status_prints_every_stored_field_as_one_sanitized_line(env: Env) -> None:
+    env.write_policy(("torra/bench", MODEL))
+    state = open_state(env.paths)
+    state.set_idle_reason(T0, f"gpu-foreign:/tmp/x{FORGED}")
+    state.record_event(T0, "tick-error", detail=f"boom{FORGED}")
+    state.insert_run(
+        RunRow(f"r1{FORGED}", "torra/bench", MODEL, f"ws{FORGED}", "fp", "running", "t")
+    )
+    state.insert_run(
+        RunRow(f"r2{FORGED}", "torra/bench", MODEL, "ws", "fp", "awaiting-review", "t2")
+    )
+    state.close()
+    code, out = env.run("status")
+    lines = out.splitlines()
+    assert code == 0 and "\x1b" not in out
+    assert [line for line in lines if line.startswith("dispatcher:")] == [
+        "dispatcher: dispatcher-down"
+    ]
+    assert "idle: gpu-foreign:/tmp/x [2J dispatcher: up" in lines
+    assert any(
+        line.startswith("last tick-error: ") and line.endswith("boom [2J dispatcher: up")
+        for line in lines
+    )
+    assert "awaiting review: r2 [2J dispatcher: up (torra/bench qwen3:8b)" in lines
+    assert any(line.startswith("running: r1 [2J dispatcher: up (") for line in lines)
+
+
+def test_status_prints_a_multi_line_policy_error_on_one_line(env: Env) -> None:
+    open_state(env.paths).close()
+    env.policy.write_text("version: 2\nhosts: [\n")
+    code, out = env.run("status")
+    lines = out.splitlines()
+    assert code == 1 and lines[-1].startswith("policy error: ") and len(lines) == 4
+
+
+BAD_BYTES = (
+    sys.executable,
+    "-c",
+    "import sys; sys.stdout.buffer.write(b'caf\\xe9'); sys.stderr.buffer.write(b'\\xff')",
+)
+
+
+def test_run_in_never_raises_on_output_that_is_not_utf8(tmp_path: Path) -> None:
+    result = _run_in(BAD_BYTES, tmp_path, {"PATH": "/usr/bin"})
+    assert result.returncode == 0 and result.stdout.startswith("caf") and result.stderr != ""
+
+
+def test_run_in_times_out_at_its_bound_as_exit_124(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert cli.SUBPROCESS_TIMEOUT_S == 45
+    monkeypatch.setattr(cli, "SUBPROCESS_TIMEOUT_S", 0.2)
+    result = _run_in([sys.executable, "-c", "import time; time.sleep(30)"], tmp_path, {})
+    assert result.returncode == 124
+
+
+def test_run_in_passes_its_45_s_bound_to_the_subprocess(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict[str, object] = {}
+
+    def fake_run(argv: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        seen.update(kw)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+    assert _run_in(["x"], tmp_path, {}).returncode == 0
+    assert seen["timeout"] == 45
+
+
+@pytest.mark.parametrize(("held", "code"), [(1, 0), (2, 1)])
+def test_start_retries_once_after_a_held_lock(
+    env: Env, monkeypatch: pytest.MonkeyPatch, held: int, code: int
+) -> None:
+    calls: list[str] = []
+    sleeps: list[float] = []
+
+    def fake_serve(_deps: Deps, _policy_path: Path, **_kw: object) -> int:
+        calls.append("serve")
+        if len(calls) <= held:
+            raise LockHeld("held")
+        return 0
+
+    monkeypatch.setattr(cli, "serve", fake_serve)
+    monkeypatch.setattr(cli.time, "sleep", sleeps.append)
+    assert env.run("start")[0] == code
+    assert len(calls) == 2 and sleeps == [1.0]

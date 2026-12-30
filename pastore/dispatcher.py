@@ -42,7 +42,7 @@ from pastore.spec import (
     idle_reason,
 )
 from pastore.state import DispatcherLock, JobRow, RunRow, State, StatePaths, open_state
-from pastore.tick_bound import TICK_BOUND_S, CriticalSections, bounded
+from pastore.tick_bound import TICK_BOUND_S, CriticalSections, TickOverrun, bounded
 
 STARVED_AFTER = timedelta(hours=24)
 TICK_S = 30.0
@@ -91,25 +91,26 @@ class Dispatcher(CriticalSections):
         """Stop leftover scopes, return running rows to pending, charge only a second consecutive crash."""
         stop_leftovers(self.deps.host.run)
         crashed: set[tuple[str, str]] = set()
-        for run in self.state.runs_with_status("running"):
-            crashed.add((run.ref, run.model))
-            self.state.update_run(replace(run, status="crashed", ended_at=iso(now)))
-            job = self.state.get_job(run.ref, run.model)
-            if job is not None:
-                self._charge(now, charge_crash(job))
-        for job in self.state.jobs_with_status("running"):
-            if (job.ref, job.model) not in crashed:
-                self.state.upsert_job(replace(job, status="pending"))
-        self.state.reset_crash_streaks(crashed)
-        detail = ",".join(f"{ref} {model}" for ref, model in sorted(crashed))
-        self.state.record_event(now, "recover", detail=detail)
+        with self.state.transaction():
+            for run in self.state.runs_with_status("running"):
+                crashed.add((run.ref, run.model))
+                self.state.update_run(replace(run, status="crashed", ended_at=iso(now)))
+                job = self.state.get_job(run.ref, run.model)
+                if job is not None:
+                    self._charge(now, charge_crash(job))
+            for job in self.state.jobs_with_status("running"):
+                if (job.ref, job.model) not in crashed:
+                    self.state.upsert_job(replace(job, status="pending"))
+            self.state.reset_crash_streaks(crashed)
+            detail = ",".join(f"{ref} {model}" for ref, model in sorted(crashed))
+            self.state.record_event(now, "recover", detail=detail)
 
     def tick(self, now: datetime) -> bool:
         """Run one decision step; False means the dispatcher should exit."""
         self._late = None
         self.state.heartbeat(now)
         policy = self.policy.current()
-        if not self._handle_stop_request(now):
+        if not self._handle_stop_request(now, policy):
             return False
         self._watch_all(now, policy)
         if self.draining:
@@ -159,7 +160,7 @@ class Dispatcher(CriticalSections):
         if gone:
             self.state.record_event(now, "runs-pruned", detail=f"{len(gone)} {gone[0]} {gone[-1]}")
 
-    def _handle_stop_request(self, now: datetime) -> bool:
+    def _handle_stop_request(self, now: datetime, policy: Policy) -> bool:
         mode = "sigterm" if self.terminated else self.state.stop_requested()
         if mode is None:
             return True
@@ -167,41 +168,74 @@ class Dispatcher(CriticalSections):
             # Logged first: on shutdown, systemd may SIGKILL us while the jobs are being stopped.
             self.state.record_event(now, "dispatcher-stop", detail=mode)
             if mode != "graceful":
-                self._stop_all(now)
+                self._stop_all(now, policy)
             self.draining = True
             self.state.clear_stop()
         return bool(self.active)
 
-    def _stop_all(self, now: datetime) -> None:
-        for run_id, active in list(self.active.items()):
-            code = active.handle.stop(self.deps.host.run)
+    def _stop_all(self, now: datetime, policy: Policy) -> None:
+        """Stop the runs still going first; a run whose process had already ended then takes the normal end path, and falls back to `stopped` if that raises."""
+        ended = []
+        for active in list(self.active.values()):
+            code = active.handle.poll()
+            if code is not None:
+                ended.append((active, code))
+                continue
+            self._stopped(active, now, active.handle.stop(self.deps.host.run))
+        for active, code in ended:
+            try:
+                self._end(active, now, policy, code, False)
+            except Exception as exc:  # noqa: BLE001 - a stop must finish; the error is recorded
+                self._run_error(now, active, exc)
+                self._stopped(active, now, code)
+            self.active.pop(active.run_id, None)
+
+    def _stopped(self, active: Active, now: datetime, code: int) -> None:
+        with self.state.transaction():
             self._end_run(active, now, "stopped", code)
             self.state.upsert_job(replace(self._job(active.spec, active.model), status="pending"))
-            del self.active[run_id]
+        del self.active[active.run_id]
 
     def _watch_all(self, now: datetime, policy: Policy) -> None:
+        """Poll every run and end the ones that ended; an error ending one is recorded, and that run stays active to be retried next tick."""
         for run_id, active in list(self.active.items()):
-            with self._critical():
-                outcome = poll_run(active, now, self.deps.host.run)
-                if outcome is None:
-                    continue
-                code, timed_out = outcome
-                # R34 order (D-052 (3)): the OOM kill is read first, once; an outage is looked for only if there was none.
-                failed = timed_out or code not in active.spec.ok_exit
-                oom = failed and not timed_out and oom_killed(self.deps.host.run, active)
-                lost = None
-                if failed and not oom:
-                    lost = outage_reason(active, policy, self.deps.http_json, self.deps.ollama_url)
-                if lost is None:
-                    self._finish(active, now, code, timed_out, oom)
-                else:
-                    self._release(active, now, code, lost)
-                del self.active[run_id]
+            try:
+                with self._critical():
+                    outcome = poll_run(active, now, self.deps.host.run)
+                    if outcome is None:
+                        continue
+                    self._end(active, now, policy, *outcome)
+                    del self.active[run_id]
+            except TickOverrun:
+                raise
+            except Exception as exc:  # noqa: BLE001 - one run's error must not stop the others
+                self._run_error(now, active, exc)
+
+    def _run_error(self, now: datetime, active: Active, exc: Exception) -> None:
+        message = f"{active.run_id}: {type(exc).__name__}: {exc}"
+        print(f"tick-error: {message}", file=sys.stderr)
+        self.state.record_event(now, "tick-error", active.spec.ref, message)
+
+    def _end(
+        self, active: Active, now: datetime, policy: Policy, code: int, timed_out: bool
+    ) -> None:
+        """End one run whose process ended, by how it ended."""
+        # R34 order (D-052 (3)): the OOM kill is read first, once; an outage is looked for only if there was none.
+        failed = timed_out or code not in active.spec.ok_exit
+        oom = failed and not timed_out and oom_killed(self.deps.host.run, active)
+        lost = None
+        if failed and not oom:
+            lost = outage_reason(active, policy, self.deps.http_json, self.deps.ollama_url)
+        if lost is None:
+            self._finish(active, now, code, timed_out, oom)
+        else:
+            self._release(active, now, code, lost)
 
     def _release(self, active: Active, now: datetime, code: int, reason: str) -> None:
         """D-052 (1): end a run an outage cut short as stopped; the first such end in a row charges nothing, a second charges an attempt as a second crash does."""
-        self._end_run(active, now, "stopped", code, reason)
-        self._charge(now, charge_crash(self._job(active.spec, active.model)))
+        with self.state.transaction():
+            self._end_run(active, now, "stopped", code, reason)
+            self._charge(now, charge_crash(self._job(active.spec, active.model)))
 
     def _charge(self, now: datetime, job: JobRow) -> None:
         """Store the job a non-ok end left; one that reached MAX_ATTEMPTS is `failed` and logs the event."""
@@ -218,8 +252,11 @@ class Dispatcher(CriticalSections):
         if not timed_out and code in spec.ok_exit:
             self._read(active, now, job, code)
             return
-        self._end_run(active, now, "timeout" if timed_out else "failed", code, "oom" if oom else "")
-        self._charge(now, charge_failure(job))
+        with self.state.transaction():
+            self._end_run(
+                active, now, "timeout" if timed_out else "failed", code, "oom" if oom else ""
+            )
+            self._charge(now, charge_failure(job))
 
     def _read(self, active: Active, now: datetime, job: JobRow, code: int) -> None:
         spec = active.spec
@@ -229,6 +266,13 @@ class Dispatcher(CriticalSections):
         ):  # D-060: the reader checks one (task, model) pair's run, so it needs the model
             env[spec.model_env] = active.model
         reader_rc = self.deps.run_in(spec.reader.argv, spec.cwd, env).returncode
+        with self.state.transaction():
+            self._read_end(active, now, job, code, reader_rc)
+
+    def _read_end(
+        self, active: Active, now: datetime, job: JobRow, code: int, reader_rc: int
+    ) -> None:
+        spec = active.spec
         if reader_rc != 0 or not isinstance(spec.reader, RunReader):
             status = "reader-failed" if reader_rc != 0 else "awaiting-review"
             self._end_run(active, now, status, code)
@@ -434,10 +478,16 @@ class Dispatcher(CriticalSections):
             and now - datetime.fromisoformat(job.last_check_at) < every
         ):
             return job
-        rc = self.deps.run_in(spec.ready.check, spec.cwd, self._env(spec)).returncode
+        try:
+            rc = self.deps.run_in(spec.ready.check, spec.cwd, self._env(spec)).returncode
+            problem = None if rc in (0, 1) else f"ready-check-exit:{rc}"
+        except TickOverrun:
+            raise
+        except Exception as exc:  # noqa: BLE001 - one pair's check must not stop the others being placed
+            rc, problem = 1, f"ready-check-error:{type(exc).__name__}: {exc}"
         job = replace(job, last_check_at=iso(now), ready_since=iso(now) if rc == 0 else None)
-        if rc not in (0, 1):
-            self._refuse(now, spec.ref, f"ready-check-exit:{rc}")
+        if problem is not None:
+            self._refuse(now, spec.ref, problem)
         self.state.upsert_job(job)
         return job
 
@@ -460,7 +510,7 @@ class Dispatcher(CriticalSections):
                 handle = self.deps.start(
                     spec, run_dir, run_id, self.deps.ollama_url, model, self.deps.base_env
                 )
-            except OSError as exc:
+            except Exception as exc:  # noqa: BLE001 - every start failure is the counted could-not-start end
                 failed = Active(spec, model, host, run_id, run_dir, now, NoHandle())
                 self._finish(failed, now, 127, False)
                 detail = f"{model}: could not start: {exc}"

@@ -569,3 +569,21 @@ def test_ack_of_a_run_from_an_older_manifest_entry_leaves_the_job_alone(paths: S
     run, job = state.get_run("r1"), state.get_job(REF, "m-a")
     assert run is not None and run.status == "done"
     assert job is not None and job.status == "pending"
+
+
+def test_a_transaction_commits_its_writes_together_or_not_at_all(paths: StatePaths) -> None:
+    state = open_state(paths)
+    with pytest.raises(RuntimeError), state.transaction():
+        state.upsert_job(JobRow("c/a", "m", "fp", "pending"))
+        state.record_event(T0, "run-end", "c/a", "r1 done 0")
+        raise RuntimeError("cut")
+    assert state.get_job("c/a", "m") is None and state.recent_events(10) == []
+    with state.transaction():
+        state.upsert_job(JobRow("c/a", "m", "fp", "pending"))
+        with state.transaction():
+            state.record_event(T0, "run-end", "c/a", "r1 done 0")
+        other = open_state(paths)
+        assert other.recent_events(10) == []  # the nested block joined the outer one
+        other.close()
+    assert state.get_job("c/a", "m") is not None and len(state.recent_events(10)) == 1
+    state.close()

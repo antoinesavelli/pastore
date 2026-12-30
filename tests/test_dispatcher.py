@@ -1691,9 +1691,9 @@ def test_a_run_stays_active_when_finishing_it_raises(
         raise RuntimeError("boom")
 
     monkeypatch.setattr(rig.d, "_finish", explode)
-    with pytest.raises(RuntimeError):
-        rig.tick()
+    assert rig.tick() is True
     assert len(rig.d.active) == 1 and len(rig.state.runs_with_status("running")) == 1
+    assert "RuntimeError: boom" in rig.events("tick-error")[0].detail
     monkeypatch.undo()
     rig.tick()
     assert [r.status for r in rig.state.runs_with_status("failed")] == ["failed"]
@@ -1710,9 +1710,9 @@ def test_a_run_stays_active_when_the_executor_probe_raises(
         raise RuntimeError("boom")
 
     monkeypatch.setattr("pastore.run_end.executor_reason", explode)
-    with pytest.raises(RuntimeError):
-        rig.tick()
+    assert rig.tick() is True
     assert len(rig.d.active) == 1 and len(rig.state.runs_with_status("running")) == 1
+    assert "RuntimeError: boom" in rig.events("tick-error")[0].detail
 
 
 def test_a_run_stays_active_when_stopping_it_raises(
@@ -1730,3 +1730,220 @@ def test_a_run_stays_active_when_stopping_it_raises(
     with pytest.raises(RuntimeError):
         rig.tick()
     assert len(rig.d.active) == 1 and rig.state.stop_requested() == "now"
+
+
+BAD_BYTES = (
+    sys.executable,
+    "-c",
+    "import sys; sys.stdout.buffer.write(b'caf\\xe9'); sys.stderr.buffer.write(b'\\xff')",
+)
+
+
+def _three_pairs(tmp_path: Path, **deps: object) -> Rig:
+    """Tasks a, b and c on their own models m1, m2 and m3, with only a and b listed so far."""
+    specs = [task(tmp_path, t, models=(f"m{i}",)) for i, t in enumerate("abc", 1)]
+    return Rig(tmp_path, specs, [("c/a", "m1"), ("c/b", "m2")], **deps)
+
+
+def test_a_reader_that_prints_bytes_that_are_not_utf8_ends_its_run(tmp_path: Path) -> None:
+    from pastore.cli import _run_in
+
+    specs = [task(tmp_path, "a", reader=RunReader(BAD_BYTES)), task(tmp_path, "b")]
+    rig = Rig(tmp_path, specs, ["c/a"], run_in=_run_in)
+    rig.tick()
+    rig.list_jobs(["c/a", "c/b"])
+    rig.clock.advance(30)
+    assert _guarded_tick(rig.d, rig.state, rig.clock) is True
+    assert rig.events("tick-error") == [] and rig.job_status("a") == "done"
+    assert [e.ref for e in rig.events("run-start")] == ["c/b", "c/a"]
+
+
+def test_an_error_ending_one_run_is_recorded_and_the_other_runs_and_starts_go_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = _three_pairs(tmp_path)
+    rig.tick()
+    assert len(rig.d.active) == 2
+    rig.list_jobs([("c/a", "m1"), ("c/b", "m2"), ("c/c", "m3")])
+    real = rig.d._read
+
+    def explode(active: object, *args: object) -> None:
+        if getattr(active, "model", None) == "m1":
+            raise RuntimeError("boom")
+        real(active, *args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(rig.d, "_read", explode)
+    rig.clock.advance(30)
+    assert rig.tick() is True
+    [error] = rig.events("tick-error")
+    assert "RuntimeError: boom" in error.detail and error.ref == "c/a"
+    assert [a.model for a in rig.d.active.values()] == ["m1", "m3"]
+    assert rig.job_status("a", "m1") == "running" and rig.job_status("b", "m2") == "done"
+    assert rig.job_status("c", "m3") == "running"
+    monkeypatch.undo()
+    rig.tick()
+    assert rig.job_status("a", "m1") == "done"
+
+
+def test_a_ready_check_that_prints_bytes_that_are_not_utf8_is_read_by_its_exit(
+    tmp_path: Path,
+) -> None:
+    from pastore.cli import _run_in
+
+    specs = [
+        task(tmp_path, "a", ready=Ready(3600, BAD_BYTES), models=("m1",)),
+        task(tmp_path, "b", models=("m2",)),
+    ]
+    rig = Rig(tmp_path, specs, [("c/a", "m1"), ("c/b", "m2")], run_in=_run_in)
+    assert _guarded_tick(rig.d, rig.state, rig.clock) is True
+    assert rig.events("tick-error") == []
+    assert sorted(e.ref for e in rig.events("run-start")) == ["c/a", "c/b"]
+
+
+def test_an_error_from_one_ready_check_is_that_pairs_refusal_and_the_others_still_start(
+    tmp_path: Path,
+) -> None:
+    calls: list[str] = []
+
+    def run_in(argv: Sequence[str], cwd: Path, env: Mapping[str, str]) -> CompletedProcess[str]:
+        calls.append(argv[0])
+        if argv[0] == "./ready":
+            raise UnicodeDecodeError("utf-8", b"\xe9", 0, 1, "invalid")
+        return CompletedProcess(list(argv), 0, "", "")
+
+    specs = [task(tmp_path, "a", ready=Ready(3600, ("./ready",))), task(tmp_path, "b")]
+    rig = Rig(tmp_path, specs, ["c/a", "c/b"], run_in=run_in)
+    assert rig.tick() is True
+    [refused] = rig.events("refused")
+    assert refused.ref == "c/a" and refused.detail.startswith("ready-check-error:")
+    assert [e.ref for e in rig.events("run-start")] == ["c/b"]
+    job = rig.state.get_job("c/a", MODEL)
+    assert job is not None and job.last_check_at is not None and job.ready_since is None
+    rig.clock.advance(30)
+    rig.tick()
+    assert calls.count("./ready") == 1  # checked again only after `every`
+    assert len(rig.events("refused")) == 1
+
+
+def test_any_error_starting_a_job_is_the_counted_could_not_start_failure(
+    tmp_path: Path,
+) -> None:
+    def start(*_args: object) -> FakeHandle:
+        raise ValueError("bad env name")
+
+    rig = Rig(tmp_path, [task(tmp_path, "a")], ["c/a"], start=start)
+    assert rig.tick() is True
+    job = rig.state.get_job("c/a", MODEL)
+    assert job is not None and (job.status, job.attempts) == ("pending", 1)
+    [run] = rig.state.runs_with_status("failed")
+    assert run.exit_code == 127 and rig.d.active == {}
+    assert rig.events("refused")[0].detail == f"{MODEL}: could not start: bad env name"
+    assert rig.state.runs_with_status("running") == []
+
+
+class ExitedHandle(FakeHandle):
+    """A run whose process has already exited with its code; stop() returns that code, as a real handle does."""
+
+    def stop(self, run: object, wait_s: float = 30.0) -> int:
+        self.stopped = True
+        code = self.codes[0]
+        assert code is not None
+        return code
+
+
+@pytest.mark.parametrize("mode", ["now", "sigterm"])
+@pytest.mark.parametrize(("code", "status", "attempts"), [(0, "done", 0), (1, "failed", 1)])
+def test_a_stop_ends_a_run_that_had_already_ended_by_its_true_outcome(
+    tmp_path: Path, mode: str, code: int, status: str, attempts: int
+) -> None:
+    rig = Rig(tmp_path, [task(tmp_path, "a")], ["c/a"])
+    rig.deps = replace(rig.deps, start=lambda *a: ExitedHandle([code]))
+    rig.d = Dispatcher(rig.deps, rig.state, PolicyCache(rig.policy, lambda _m: None))
+    rig.tick()
+    if mode == "now":
+        rig.state.request_stop("now")
+    else:
+        rig.d.terminated = True
+    rig.clock.advance(30)
+    assert rig.tick() is False
+    [run] = rig.state.runs_with_status(status)
+    job = rig.state.get_job("c/a", MODEL)
+    assert run.exit_code == code and job is not None and job.attempts == attempts
+    assert rig.state.runs_with_status("stopped") == []
+    assert rig.run_in_calls == ([["./read"]] if code == 0 else [])
+    [stop] = rig.events("dispatcher-stop")
+    assert all(stop.id < e.id for e in rig.events("run-end"))
+
+
+def test_a_stop_stops_the_running_runs_before_it_reads_the_ended_ones(tmp_path: Path) -> None:
+    rig = _three_pairs(tmp_path)
+    rig.next_codes = [None]
+    rig.tick()
+    rig.handles[0].codes = [0]  # m1 has ended by itself; m2 is still running
+    rig.state.request_stop("now")
+    assert rig.tick() is False
+    ends = sorted(rig.events("run-end"), key=lambda e: e.id)
+    assert [e.detail.split()[1] for e in ends] == ["stopped", "done"]
+    assert not rig.handles[0].stopped and rig.handles[1].stopped
+    assert rig.job_status("a", "m1") == "done" and rig.job_status("b", "m2") == "pending"
+
+
+def test_a_stop_falls_back_to_stopped_when_ending_an_ended_run_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = Rig(tmp_path, [task(tmp_path, "a")], ["c/a"])
+    rig.tick()
+
+    def explode(*_args: object) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(rig.d, "_read", explode)
+    rig.state.request_stop("now")
+    assert rig.tick() is False
+    [run] = rig.state.runs_with_status("stopped")
+    assert run.exit_code == 0 and rig.job_status("a") == "pending"
+    assert "RuntimeError: boom" in rig.events("tick-error")[0].detail
+
+
+class Killed(BaseException):
+    """A hard kill in the middle of a write."""
+
+
+@pytest.mark.parametrize("code", [0, 1])
+def test_a_kill_during_a_runs_end_leaves_none_of_the_end_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    rig = Rig(tmp_path, [task(tmp_path, "a")], ["c/a"])
+    rig.next_codes = [code]
+    rig.tick()
+
+    def die(_job: object) -> None:
+        raise Killed
+
+    monkeypatch.setattr(rig.state, "upsert_job", die)
+    with pytest.raises(Killed):
+        rig.tick()
+    monkeypatch.undo()
+    [run] = rig.state.runs_with_status("running")
+    assert run.ended_at is None and rig.job_status("a") == "running"
+    assert rig.events("run-end") == []
+
+
+@pytest.mark.parametrize(
+    ("reader", "rc", "status"),
+    [
+        (RunReader(("./read",)), 0, "done"),
+        (RunReader(("./read",)), 3, "blocked"),
+        (ValidateReader(("./validate",), "owner"), 0, "blocked"),
+    ],
+)
+def test_an_ok_end_resets_the_attempts_whatever_its_reader_says(
+    tmp_path: Path, reader: RunReader | ValidateReader, rc: int, status: str
+) -> None:
+    rig = Rig(tmp_path, [task(tmp_path, "a", reader=reader)], ["c/a"])
+    rig.state.upsert_job(JobRow("c/a", MODEL, "fp-a", "pending", attempts=2, crash_streak=1))
+    rig.reader_rc[reader.argv[0]] = rc
+    rig.tick()
+    rig.tick()
+    job = rig.state.get_job("c/a", MODEL)
+    assert job is not None and (job.status, job.attempts, job.crash_streak) == (status, 0, 0)
