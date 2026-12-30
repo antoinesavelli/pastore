@@ -7,6 +7,8 @@ import fcntl
 import json
 import os
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import astuple, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -192,6 +194,20 @@ class State:
 
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
+        self._in_transaction = False
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Commit every write made inside at once, or none of them on an error; a nested one joins the outer."""
+        if self._in_transaction:
+            yield
+            return
+        self._in_transaction = True
+        try:
+            with self._conn:
+                yield
+        finally:
+            self._in_transaction = False
 
     def close(self) -> None:
         """Close the connection."""
@@ -218,7 +234,7 @@ class State:
 
     def heartbeat(self, now: datetime) -> None:
         """Record that the dispatcher loop is alive."""
-        with self._conn:
+        with self.transaction():
             self._set_meta("heartbeat_at", _iso(now))
 
     def last_heartbeat(self) -> datetime | None:
@@ -230,7 +246,7 @@ class State:
         self, now: datetime, kind: str, ref: str | None = None, detail: str = ""
     ) -> None:
         """Append an event; the kind must be a known one."""
-        with self._conn:
+        with self.transaction():
             self._event(now, kind, ref, detail)
 
     def recent_events(self, limit: int) -> list[EventRow]:
@@ -244,14 +260,14 @@ class State:
         """Store the idle reason, logging an `idle` event only when it changes."""
         name, _, detail = reason.partition(":")
         idle_reason(name, detail)
-        with self._conn:
+        with self.transaction():
             if self._meta("idle_reason") != reason:
                 self._set_meta("idle_reason", reason)
                 self._event(now, "idle", None, reason)
 
     def clear_idle_reason(self) -> None:
         """Forget the idle reason (a job is running)."""
-        with self._conn:
+        with self.transaction():
             self._conn.execute("DELETE FROM meta WHERE key='idle_reason'")
 
     def idle_reason(self) -> str | None:
@@ -260,7 +276,7 @@ class State:
 
     def record_contract_pass(self, ref: str, fingerprint: str, now: datetime) -> None:
         """Record that `check --contract` passed for this task entry."""
-        with self._conn:
+        with self.transaction():
             self._conn.execute(
                 "INSERT OR REPLACE INTO contracts(ref, fingerprint, passed_at) VALUES(?, ?, ?)",
                 (ref, fingerprint, _iso(now)),
@@ -278,7 +294,7 @@ class State:
 
     def upsert_job(self, job: JobRow) -> None:
         """Insert or replace the job row of this task and model."""
-        with self._conn:
+        with self.transaction():
             self._conn.execute(
                 "INSERT OR REPLACE INTO jobs VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 astuple(job),
@@ -286,14 +302,14 @@ class State:
 
     def insert_run(self, run: RunRow) -> None:
         """Insert a new run row."""
-        with self._conn:
+        with self.transaction():
             self._conn.execute(
                 "INSERT INTO runs VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", astuple(run)
             )
 
     def update_run(self, run: RunRow) -> None:
         """Replace an existing run row; StateError if it does not exist."""
-        with self._conn:
+        with self.transaction():
             cursor = self._conn.execute(
                 "UPDATE runs SET ref=?, model=?, host=?, fingerprint=?, status=?, started_at=?, "
                 "ended_at=?, exit_code=?, detail=? WHERE run_id=?",
@@ -356,7 +372,7 @@ class State:
 
     def set_workload_watch(self, text: str) -> None:
         """Store the R35 watch status (armed, down, no-signal, unreadable: ..., off)."""
-        with self._conn:
+        with self.transaction():
             self._set_meta("workload_watch", text)
 
     def workload_watch(self) -> str | None:
@@ -386,7 +402,7 @@ class State:
         count, newest = self._conn.execute(
             "SELECT COUNT(*), MAX(id) FROM events WHERE kind='workload-overlap' AND id>?", (acked,)
         ).fetchone()
-        with self._conn:
+        with self.transaction():
             self._set_meta("workload_acked_id", str(max(acked, newest or 0)))
             self._event(now, "workload-ack", None, f"cleared {count}")
         return int(count)
@@ -395,7 +411,7 @@ class State:
         """Ask the dispatcher to exit (after the running job, or now)."""
         if mode not in ("graceful", "now"):
             raise ValueError(f"stop mode must be graceful or now, got {mode!r}")
-        with self._conn:
+        with self.transaction():
             self._set_meta("stop_requested", mode)
 
     def stop_requested(self) -> str | None:
@@ -404,12 +420,12 @@ class State:
 
     def clear_stop(self) -> None:
         """Drop any pending stop request."""
-        with self._conn:
+        with self.transaction():
             self._conn.execute("DELETE FROM meta WHERE key='stop_requested'")
 
     def request_run_now(self, ref: str, model: str) -> None:
         """Ask the dispatcher to start this pending job next."""
-        with self._conn:
+        with self.transaction():
             self._set_meta("run_now", json.dumps([ref, model]))
 
     def run_now_requested(self) -> tuple[str, str] | None:
@@ -429,7 +445,7 @@ class State:
 
     def clear_run_now(self, expected: tuple[str, str] | None = None) -> None:
         """Drop the pending run-now request; with `expected`, only if it is still that (ref, model), in one statement."""
-        with self._conn:
+        with self.transaction():
             if expected is None:
                 self._conn.execute("DELETE FROM meta WHERE key='run_now'")
             else:
@@ -441,7 +457,7 @@ class State:
     def reset_crash_streaks(self, except_keys: set[tuple[str, str]]) -> None:
         """Zero the crash streak of every job (ref, model) not running at this crash (D-012: only consecutive crashes count)."""
         sql = "UPDATE jobs SET crash_streak=0"
-        with self._conn:
+        with self.transaction():
             if except_keys:
                 marks = ",".join(["(?, ?)"] * len(except_keys))
                 args = tuple(part for key in sorted(except_keys) for part in key)
@@ -451,7 +467,7 @@ class State:
 
     def rerun(self, ref: str, model: str) -> None:
         """Put a job back to pending with its counters cleared."""
-        with self._conn:
+        with self.transaction():
             cursor = self._conn.execute(
                 "UPDATE jobs SET status='pending', attempts=0, crash_streak=0 WHERE ref=? AND model=?",
                 (ref, model),
@@ -465,7 +481,7 @@ class State:
         if run is None or run.status != "awaiting-review":
             state = "no such run" if run is None else f"status {run.status}"
             raise StateError(f"run {run_id} is not awaiting review ({state})")
-        with self._conn:
+        with self.transaction():
             self._conn.execute("UPDATE runs SET status='done' WHERE run_id=?", (run_id,))
             self._conn.execute(
                 "UPDATE jobs SET status='done' WHERE ref=? AND model=? AND fingerprint=?",

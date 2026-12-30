@@ -63,14 +63,12 @@ class Blocker:
 
 
 class Failing:
-    """The injected run_in: works for `work_s`, then fails."""
+    """The injected manifest loader: works for `work_s`, then fails (an error no step of the tick catches)."""
 
     def __init__(self, work_s: float) -> None:
         self.work_s = work_s
 
-    def __call__(
-        self, argv: Sequence[str], cwd: Path, env: Mapping[str, str]
-    ) -> CompletedProcess[str]:
+    def __call__(self, path: Path, consumer: str) -> dict[str, TaskSpec]:
         time.sleep(self.work_s)
         raise RuntimeError("the check failed")
 
@@ -438,7 +436,7 @@ def test_a_tick_that_fails_late_leaves_no_timer_to_fire_in_the_nap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     spec = task(tmp_path, "a", ready=Ready(1, ("./ready",)))
-    rig = rig_with(tmp_path, [spec], run_in=Failing(0.2))
+    rig = rig_with(tmp_path, [spec], load_manifest=Failing(0.2))
     drive = Drive(rig, monkeypatch)
     # The tick fails 0.2 s into its 0.3 s bound and the nap lasts 0.4 s: a timer left armed would fire in the nap.
     drive.run(lambda _n: rig.state.request_stop("now"), real_nap_s=0.4)
@@ -450,7 +448,7 @@ def test_the_timer_is_disarmed_before_the_tick_error_is_recorded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     spec = task(tmp_path, "a", ready=Ready(1, ("./ready",)))
-    rig = rig_with(tmp_path, [spec], run_in=Failing(0.0))
+    rig = rig_with(tmp_path, [spec], load_manifest=Failing(0.0))
     drive = Drive(rig, monkeypatch)
 
     def on_nap(_n: int) -> None:
