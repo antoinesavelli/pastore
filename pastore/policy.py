@@ -59,8 +59,8 @@ HEADER = (
     "# Each host's context is its Ollama's default context length in tokens;"
     " placement counts KV cache per slot at it (D-041).\n"
     "# Each host's vram_gib is the usable VRAM its Ollama reports, in GiB (D-050).\n"
-    "# A CPU job (a task with `needs`) is listed by its task alone. A host's job_cpus and job_mem_gib are what such"
-    " jobs may use there together (R36).\n"
+    "# A CPU job (a task with `needs`) is listed by its task alone. The workstation's job_cpus and job_mem_gib are"
+    " what such jobs may use together (R36).\n"
 )
 
 
@@ -125,6 +125,8 @@ def _parse_host(name: object, body: object, problems: list[str]) -> Host | None:
     }
     if isinstance(body, dict) and JOB_SHARE.keys() & body.keys():  # R36: optional, both or neither
         shape |= JOB_SHARE
+        if name != WORKSTATION:
+            problems.append(f"host {name!r}: a share for jobs is read on {WORKSTATION!r} only")
     fields = check_fields(f"host {name!r}", body, shape, problems)
     return None if fields is None else Host(name, **fields)
 

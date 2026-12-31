@@ -959,6 +959,33 @@ def test_a_batch_run_goes_to_the_host_its_run_was_assigned(tmp_path: Path) -> No
     run(scenario())
 
 
+def test_a_cpu_jobs_run_is_refused_a_model_request(tmp_path: Path) -> None:
+    """R36: a CPU job's run was started with no model, so the gateway relays nothing for it."""
+
+    async def scenario() -> None:
+        state = open_state(default_paths(tmp_path))
+        state.insert_run(
+            RunRow(
+                "r1",
+                "torra/tests",
+                "",
+                WORKSTATION,
+                "f" * 8,
+                "running",
+                "2026-10-30T01:00:00+00:00",
+            )
+        )
+        state.close()
+        async with rig(tmp_path, [who(Level.BATCH, "pastore-r1", "r1")]) as r:
+            reply = await r.send("POST", "/api/chat", CHAT)
+            assert reply.status == 403 and b"CPU job" in reply.body
+            assert not r.fakes[WORKSTATION].requests
+            await r.wait_journal(1)
+            assert r.journal()[0]["status"] == "403"
+
+    run(scenario())
+
+
 def _no_database(paths: StatePaths) -> str:
     return "r1"
 

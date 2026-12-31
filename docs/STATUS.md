@@ -25,7 +25,7 @@ each unit checked by a separate fresh reviewer against the tests and checks; the
 | 6, 6b Review and fix rounds with fresh reviewers; hardening from the owner's answers (D-050, D-052) | Done |
 | 7 Audit | Run 2026-12-29; fixes in D-068 and D-069 |
 | 8 Soak and close | Remaining |
-| 9 CPU jobs on the workstation (R36, D-072) | Built; no CPU job is listed and check 16 has not been run live |
+| 9 CPU jobs on the workstation (R36, D-072) | Built and audited on a branch; the audit's findings fixed or listed as left in D-072; not merged; no CPU job is listed and check 16 has not been run live |
 
 ## Open items
 

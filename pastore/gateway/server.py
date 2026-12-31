@@ -489,7 +489,7 @@ class _Gateway:
         )
 
     def _host_for(self, who: Attribution) -> str:
-        """R24: levels 1-5 go to the workstation; batch goes to its run's host, else the workstation."""
+        """R24: levels 1-5 go to the workstation; batch goes to its run's host, else the workstation. R36: a CPU job's run, started with no model, is refused (403)."""
         if who.level is not Level.BATCH or who.run_id is None:
             return WORKSTATION
         try:
@@ -500,6 +500,8 @@ class _Gateway:
                 state.close()
         except (StateError, sqlite3.Error, OSError):
             return WORKSTATION
+        if run is not None and not run.model:
+            raise web.HTTPForbidden(text="a CPU job is given no model: its task declares needs")
         return run.host if run is not None and run.host in self._policy.hosts else WORKSTATION
 
     async def _relay(

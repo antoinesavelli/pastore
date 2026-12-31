@@ -1,6 +1,6 @@
-"""A running job (`Active`), its poll, the reads that explain how its run ended (the kernel log's OOM kill, R34; an outage of the gateway or the executor, D-050 (4), D-052 (1)) and the attempt charges (D-012, D-052 (1)).
+"""A running job (`Active`), its poll, the reads that explain how its run ended (a memory kill of its scope, R34, R36; an outage of the gateway or the executor, D-050 (4), D-052 (1)) and the attempt charges (D-012, D-052 (1)).
 
-Depends on: contract (Started), hosts (HttpJson, PROBE_TIMEOUT_S, executor_reason), policy (Policy), runner (RunDir, Runner, scope_oom_killed), spec (TaskSpec, WORKSTATION, idle_reason), state (JobRow).
+Depends on: contract (Started), hosts (HttpJson, PROBE_TIMEOUT_S, executor_reason), policy (Policy), runner (RunDir, Runner, scope_oom_killed, scope_result), spec (TaskSpec, WORKSTATION, idle_reason), state (JobRow).
 """
 
 import urllib.error
@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from pastore.contract import Started
 from pastore.hosts import PROBE_TIMEOUT_S, HttpJson, executor_reason
 from pastore.policy import Policy
-from pastore.runner import RunDir, Runner, scope_oom_killed
+from pastore.runner import RunDir, Runner, scope_oom_killed, scope_result
 from pastore.spec import WORKSTATION, TaskSpec, idle_reason
 from pastore.state import JobRow
 
@@ -56,9 +56,11 @@ def poll_run(active: Active, now: datetime, run: Runner) -> tuple[int, bool] | N
 
 
 def oom_killed(run: Runner, active: Active) -> bool:
-    """True when this boot's kernel log holds an OOM kill whose victim sat in the run's own scope."""
+    """True when this boot's kernel log holds an OOM kill whose victim sat in the run's own scope, or systemd recorded one for a CPU job's scope (R36)."""
     if isinstance(active.handle, NoHandle):
         return False
+    if active.spec.needs is not None and scope_result(run, active.run_id) == "oom-kill":
+        return True
     return scope_oom_killed(run, active.run_id, active.started_at)
 
 

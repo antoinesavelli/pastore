@@ -44,7 +44,7 @@ cd pastore
 cp policy.example.yaml policy.yaml                 # then edit your hosts, consumers and pairs
 uv sync
 uv run pastore check <path-to-gpu-tasks.yaml>      # validate a consumer manifest
-uv run pastore check --contract <consumer>/<task>  # contract test against the fake Ollama (dispatcher stopped, R16)
+uv run pastore check --contract <consumer>/<task>  # contract test: the fake Ollama, or stop and memory kill for a CPU job (dispatcher stopped, R16)
 uv run pastore status                              # dispatcher, hosts, gateway, runs
 systemd-run --user --scope -p MemoryMax=8G -p MemorySwapMax=0 -- timeout 900 uv run pytest -q
 ```
@@ -71,7 +71,7 @@ is `docs/STATUS.md`, and agent instructions are `AGENTS.md`.
 | `pastore/` | Package; one line per module below, the module split is in `docs/DESIGN.md` §7 |
 | `pastore/cli.py` · `__main__.py` | Entry point: every subcommand (`status` marks a listed pair whose evidence file's sha256 changed as `evidence-changed`; `ack-workload` clears reviewed watch overlaps); the only place the real clock and host are bound |
 | `pastore/dispatcher.py` | The loop (`serve`, which binds SIGTERM and the SIGALRM tick bound and restores both on exit) and one-tick decisions: listing gate, idle reasons, N runs per host, placement, attempts, crashes, readers, run-now (cleared only where acted on), the daily run-folder prune |
-| `pastore/placement.py` · `hosts.py` | Where a run goes (R25 with D-041: need, free VRAM from the host's `vram_gib`, preference, `no-fit`) · per-host model facts and the executor probe (`executor-down`) |
+| `pastore/placement.py` · `hosts.py` | Where a run goes (R25 with D-041: need, free VRAM from the host's `vram_gib`, preference, `no-fit`; a CPU job's fit in the share for jobs, R36) · per-host model facts and the executor probe (`executor-down`) |
 | `pastore/policy.py` | `policy.yaml`: parse (no YAML aliases; a crafted file is a `PolicyError`, so the last good policy stays), last-good cache, add/remove rendering and diff |
 | `pastore/policy_watch.py` | The optional `watch:` section of `policy.yaml`: parse into typed signals and render them back |
 | `pastore/policy_fields.py` | The field validators, YAML quoting and the alias-refusing loader that `policy.py`, `policy_watch.py` and `manifest.py` share |
@@ -81,7 +81,7 @@ is `docs/STATUS.md`, and agent instructions are `AGENTS.md`.
 | `pastore/workload_watch.py` | The R35 foreign-workload watch: the journals of the units named in `policy.yaml` `watch:`, read through an injected reader, against executor run spans; records `workload-overlap` and alerts only; `off` without a `watch:` section |
 | `pastore/tick_bound.py` | The 60 s bound on a dispatcher tick (D-050 (6)): the one-shot SIGALRM timer, `TickOverrun`, and the critical sections that defer an overrun |
 | `pastore/run_end.py` | A running job (`Active`, `NoHandle`), its poll (`poll_run`) and how its run ended: `oom_killed`, `outage_reason` with `gateway_outage` and `link_restarted` (a run cut by an outage is `stopped`, free the first time and charged from a second in a row, D-052 (1)), and the attempt charges (`charge_failure`, `charge_crash`, `MAX_ATTEMPTS`) |
-| `pastore/runner.py` · `contract.py` | Run dirs and `prune_run_dirs` (30-day retention; the dispatcher keeps each pair's latest and every run awaiting review, D-050 (7), D-052 (5)), env, `systemd-run --user` scope, stop, recovery · the three-scenario contract test |
+| `pastore/runner.py` · `contract.py` | Run dirs and `prune_run_dirs` (30-day retention; the dispatcher keeps each pair's latest and every run awaiting review, D-050 (7), D-052 (5)), env, `systemd-run --user` scope (with a CPU job's limits), stop, a scope's state and memory kill, recovery · the contract test: three scenarios for a model job, two for a CPU job |
 | `pastore/spec.py` · `fake_ollama.py` | Shared value types and closed lists · the fake Ollama `check --contract` and the tests run against (model sizes, `/api/ps`, `/api/show`) |
 | `pastore/gateway/` | The Ollama front door (R20-R24, R32): `attribution.py` (peer or `/proc` client to a source level), `queue.py` (per-host slots, level then FIFO, starvation), `server.py` (the aiohttp proxy: the `Host` name check, the body read before the queue with its memory room, the 5 min upstream idle limit, the 60 s client stall limit and the refusal of ten routes off this machine; `/pastore/status`, which reports `started_at`), `__main__.py` (`python -m pastore.gateway`; starts on the last good policy copy `~/.local/state/pastore/gateway-policy.yaml` when `policy.yaml` fails to load) |
 | `deploy/` | Unit text to copy and edit, none installed by the repo: `pastore.service` (the dispatcher's user unit), `pastore-gateway.service` (the gateway), `pastore-executor-link.service` (the local forward to the second host, R26) · `measure_ttfb.py`, the gateway time-to-first-byte measurement · `measure_throughput.py` and `sample_executor.py`, the throughput and second-host health measurements |

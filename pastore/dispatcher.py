@@ -1,6 +1,6 @@
 """The fleet dispatcher: each tick heartbeats, honours stop and run-now requests, watches every running job, places the ready ones, and records any watched-workload disruption that overlaps an executor run (R35); a tick is bounded at 60 s (D-050 (6)).
 
-Depends on: policy (PolicyCache), manifest, state (State, rows, lock), checks (Host), hosts (read_host), placement (place), runner, run_end (Active, NoHandle, charge_crash, charge_failure, oom_killed, outage_reason, overdue, poll_run), tick_bound, contract (Started), spec, workload_watch.
+Depends on: policy (PolicyCache), manifest, state (State, rows, lock), checks (Host), hosts (read_host), placement (place, cpu_wait, over_share), runner, run_end (Active, NoHandle, charge_crash, charge_failure, oom_killed, outage_reason, overdue, poll_run), tick_bound, contract (Started), spec, workload_watch.
 """
 
 import math
@@ -26,7 +26,14 @@ from pastore.checks import (
 from pastore.contract import Started
 from pastore.hosts import HostState, HttpJson, read_host
 from pastore.manifest import ManifestError
-from pastore.placement import HostLoad, ModelFacts, cpu_wait, kv_bytes_per_slot, place
+from pastore.placement import (
+    HostLoad,
+    ModelFacts,
+    cpu_wait,
+    kv_bytes_per_slot,
+    over_share,
+    place,
+)
 from pastore.policy import Policy, PolicyCache
 from pastore.run_end import (
     Active,
@@ -38,7 +45,14 @@ from pastore.run_end import (
     overdue,
     poll_run,
 )
-from pastore.runner import RunDir, fresh_run_dir, prune_run_dirs, stop_leftovers
+from pastore.runner import (
+    RunDir,
+    forget_scope,
+    fresh_run_dir,
+    kill_scope,
+    prune_run_dirs,
+    stop_leftovers,
+)
 from pastore.spec import (
     BASE_ENV_KEYS,
     RUN_DIR_ENV,
@@ -126,7 +140,7 @@ class Dispatcher(CriticalSections):
         self._late = None
         self.state.heartbeat(now)
         policy = self.policy.current()
-        if not self._handle_stop_request(now):
+        if not self._handle_stop_request(now, policy):
             return False
         self._watch_all(now, policy)
         if self.draining:
@@ -181,7 +195,7 @@ class Dispatcher(CriticalSections):
         if gone:
             self.state.record_event(now, "runs-pruned", detail=f"{len(gone)} {gone[0]} {gone[-1]}")
 
-    def _handle_stop_request(self, now: datetime) -> bool:
+    def _handle_stop_request(self, now: datetime, policy: Policy) -> bool:
         mode = "sigterm" if self.terminated else self.state.stop_requested()
         if mode is None:
             return True
@@ -189,13 +203,13 @@ class Dispatcher(CriticalSections):
             # Logged first: on shutdown, systemd may SIGKILL us while the jobs are being stopped.
             self.state.record_event(now, "dispatcher-stop", detail=mode)
             if mode != "graceful":
-                self._stop_all(now)
+                self._stop_all(now, policy)
             self.draining = True
             self.state.clear_stop()
         return bool(self.active)
 
-    def _stop_all(self, now: datetime) -> None:
-        """Stop the runs still going first; then a run that had already ended ok is finished (reader, done), and any other end is `stopped`, uncharged."""
+    def _stop_all(self, now: datetime, policy: Policy) -> None:
+        """Stop the runs still going first; then a run that had already ended ok is ended as at any tick (reader, done; R36 for a CPU job), and any other end is `stopped`, uncharged."""
         ended = []
         for active in list(self.active.values()):
             code = active.handle.poll()
@@ -208,13 +222,16 @@ class Dispatcher(CriticalSections):
             )
         for active, code in ended:
             try:
-                self._finish(active, now, code, False)
+                self._end(active, now, policy, code, False)
             except Exception as exc:  # noqa: BLE001 - a stop must finish; the error is recorded
                 self._run_error(now, active, exc)
                 self._stopped(active, now, code)
             self.active.pop(active.run_id, None)
 
     def _stopped(self, active: Active, now: datetime, code: int) -> None:
+        if active.spec.needs is not None:
+            kill_scope(self.deps.host.run, active.run_id)
+            forget_scope(self.deps.host.run, active.run_id)
         with self.state.transaction():
             self._end_run(active, now, "stopped", code)
             self.state.upsert_job(replace(self._job(active.spec, active.model), status="pending"))
@@ -247,10 +264,15 @@ class Dispatcher(CriticalSections):
         """End one run whose process ended, by how it ended."""
         # R34 order (D-052 (3)): the OOM kill is read first, once; an outage is looked for only if there was none.
         failed = timed_out or code not in active.spec.ok_exit
-        oom = failed and not timed_out and oom_killed(self.deps.host.run, active)
+        cpu = active.spec.needs is not None
+        # R36: a CPU job's memory kill is read after an ok exit too, as a wrapper can outlive the killed worker.
+        oom = (failed or cpu) and not timed_out and oom_killed(self.deps.host.run, active)
+        # What the job left running would use the share now counted free, and could still write its result.
+        if cpu:
+            kill_scope(self.deps.host.run, active.run_id)
         lost = None
         # A CPU job uses neither the gateway nor the executor, so no outage explains its end (R36).
-        if failed and not oom and active.spec.needs is None:
+        if failed and not oom and not cpu:
             lost = outage_reason(
                 active, policy, self.deps.http_json, self.deps.ollama_url, self.deps.host.run
             )
@@ -258,6 +280,8 @@ class Dispatcher(CriticalSections):
             self._finish(active, now, code, timed_out, oom)
         else:
             self._release(active, now, code, lost)
+        if cpu:
+            forget_scope(self.deps.host.run, active.run_id)
 
     def _release(self, active: Active, now: datetime, code: int, reason: str) -> None:
         """D-052 (1): end a run an outage cut short as stopped; the first such end in a row charges nothing, a second charges an attempt as a second crash does."""
@@ -277,7 +301,7 @@ class Dispatcher(CriticalSections):
     ) -> None:
         spec = active.spec
         job = replace(self._job(spec, active.model), crash_streak=0)
-        if not timed_out and code in spec.ok_exit:
+        if not timed_out and not oom and code in spec.ok_exit:
             self._read(active, now, job, code)
             return
         with self.state.transaction():
@@ -383,20 +407,30 @@ class Dispatcher(CriticalSections):
     def _place_ready(
         self, now: datetime, policy: Policy, ready: list[Unit], forced: Unit | None
     ) -> tuple[int, str]:
-        """Start the ready CPU jobs, then the model jobs, which alone wait on the GPU and Ollama checks (R36); the starts attempted and why a unit left waiting waits."""
+        """Start the ready CPU jobs and the model jobs, which alone wait on the GPU and Ollama checks (R36), the kind `run-now` asked for first (R16); the starts attempted and why a unit left waiting waits."""
         cpu = [(unit, needs) for unit in ready if (needs := unit[0].needs) is not None]
         models = [unit for unit in ready if unit[0].needs is None]
-        placed, reason = self._place_cpu(now, policy.hosts[WORKSTATION], cpu, forced)
+        model_first = forced is not None and forced[0].needs is None
+        placed, held = self._place_models(now, policy, models, forced) if model_first else (0, None)
+        started, reason = self._place_cpu(now, policy.hosts[WORKSTATION], cpu, forced)
+        if not model_first:
+            placed, held = self._place_models(now, policy, models, forced)
+        return placed + started, reason if held is None else held
+
+    def _place_models(
+        self, now: datetime, policy: Policy, models: list[Unit], forced: Unit | None
+    ) -> tuple[int, str | None]:
+        """Start each ready model job where it fits, once the GPU and Ollama checks pass; the starts attempted and why a unit left waiting waits (None with no model job ready)."""
         if not models:
-            return placed, reason
+            return 0, None
         held = host_idle_reason(self.deps.host, self.deps.ollama_url)
         if held is None:
             states = self._read_hosts(policy, models)
             held = _unplaced_reason(states)
-            placed += self._place_all(now, self._loads(states), models, forced, held)
-        elif forced is not None and forced[0].needs is None:
+            return self._place_all(now, self._loads(states), models, forced, held), held
+        if forced is not None and forced[0].needs is None:
             self._refuse_run_now(now, forced[0].ref, forced[1], held)
-        return placed, held
+        return 0, held
 
     def _place_cpu(
         self, now: datetime, host: PolicyHost, units: list[tuple[Unit, Needs]], forced: Unit | None
@@ -434,7 +468,7 @@ class Dispatcher(CriticalSections):
     def _read_hosts(self, policy: Policy, ready: list[Unit]) -> list[HostState]:
         """Every policy host's facts for the ready units' models and the held ones; `loaded_seen` keeps the size of a model loaded at the host's own context."""
         wanted = [model for _, model in ready]
-        wanted += [a.model for a in self.active.values() if a.spec.needs is None]
+        wanted += [a.model for a in self.active.values()]
         states = [read_host(host, self.deps.http_json, wanted) for host in policy.hosts.values()]
         for state in states:
             for model in state.at_context:
@@ -500,17 +534,11 @@ class Dispatcher(CriticalSections):
             except (ManifestError, OSError, KeyError) as exc:
                 self._refuse(now, pair.task, f"manifest: {exc}")
                 continue
-            if spec.needs is not None and pair.model:
-                self._refuse(now, pair.task, "a task with needs is listed without a model")
-                continue
-            if spec.needs is None and pair.model not in spec.models:
-                self._refuse(
-                    now, pair.task, f"model {pair.model!r} is not in the manifest's models"
-                )
-                continue
-            if not self.state.has_contract_pass(pair.task, spec.fingerprint):
-                detail = f"no contract pass for fingerprint {spec.fingerprint[:12]}"
-                self._refuse(now, pair.task, detail)
+            problem = _listing_problem(policy, spec, pair.model)
+            if problem is None and not self.state.has_contract_pass(pair.task, spec.fingerprint):
+                problem = f"no contract pass for fingerprint {spec.fingerprint[:12]}"
+            if problem is not None:
+                self._refuse(now, pair.task, problem)
                 continue
             units.append((spec, pair.model))
         return units
@@ -593,6 +621,17 @@ class Dispatcher(CriticalSections):
                 return False
             self.active[run_id] = Active(spec, model, host, run_id, run_dir, now, handle)
             return True
+
+
+def _listing_problem(policy: Policy, spec: TaskSpec, model: str) -> str | None:
+    """Why a pair cannot run as it is listed (its listing against its kind, R29, R36; a CPU job's needs against the share), or None."""
+    if spec.needs is None:
+        return None if model in spec.models else f"model {model!r} is not in the manifest's models"
+    if model:
+        return "a task with needs is listed without a model"
+    if over_share(policy.hosts[WORKSTATION], spec.needs):
+        return f"its needs are over the share for jobs on {WORKSTATION}"
+    return None
 
 
 def _kv_per_slot(state: HostState, model: str) -> int | None:

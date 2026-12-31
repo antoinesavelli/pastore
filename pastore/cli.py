@@ -1,6 +1,6 @@
 """The pastore command line: start, stop, status (state plus the gateway's /pastore/status), add/remove (gated), check [--contract], run-now, rerun, ack, ack-workload, reset.
 
-Depends on: spec (Level, Pair, TaskSpec), policy, manifest, state, dispatcher (serve), contract, hosts (HttpJson, injected for the gateway read), checks/runner real bindings; binds the real clock only here.
+Depends on: spec (Level, Pair, TaskSpec, WORKSTATION), policy, manifest, state, dispatcher (serve), contract, placement (over_share), hosts (HttpJson, injected for the gateway read), checks/runner real bindings; binds the real clock only here.
 """
 
 import argparse
@@ -27,6 +27,7 @@ from pastore.contract import run_contract
 from pastore.dispatcher import Deps, serve
 from pastore.hosts import HttpJson
 from pastore.manifest import ManifestError, load_manifest
+from pastore.placement import over_share
 from pastore.policy import (
     Policy,
     PolicyError,
@@ -37,7 +38,7 @@ from pastore.policy import (
     with_job_removed,
 )
 from pastore.runner import start_run
-from pastore.spec import Level, Pair, TaskSpec
+from pastore.spec import WORKSTATION, Level, Pair, TaskSpec
 from pastore.state import (
     DispatcherLock,
     LockHeld,
@@ -345,6 +346,11 @@ def _add(ctx: Ctx, args: argparse.Namespace) -> int:
     pair = _new_pair(spec, args)
     if isinstance(pair, str):
         return _refuse(pair)
+    if spec.needs is not None and over_share(policy.hosts[WORKSTATION], spec.needs):
+        return _refuse(
+            f"{args.ref}: its needs are over the share for jobs on {WORKSTATION} "
+            "(job_cpus and job_mem_gib in policy.yaml), so it could never start"
+        )
     if not _has_contract_pass(ctx, args.ref, spec.fingerprint):
         return _refuse(
             f"{args.ref}: no passing contract test for its current manifest entry; "

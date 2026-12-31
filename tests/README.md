@@ -19,7 +19,7 @@ Tests for pastore. No test touches the real GPU, the real Ollama, real systemd o
 | `test_dispatcher_tick_bound.py` | D-050 (6): the 60 s SIGALRM tick bound over the real `serve`: an overrun is a `tick-error`, a start, an end or a stop in progress finishes first, a running job is never touched, the timer is disarmed before the nap, a pending run-now survives an overrun, the handlers are restored |
 | `test_retention.py` | D-050 (7): run folders older than 30 days are deleted except each pair's latest; the run rows stay |
 | `test_placement.py` | The R25 fit rule with D-041 (KV per slot, loaded size), preference order, check 8 |
-| `test_cpu_jobs.py` | R36, CPU jobs end to end: the manifest's `needs`, a host's share for jobs, the task-only listing, the scope limits, the fit rule, the `stop` and `oom` contract scenarios over real child processes, the dispatcher's placement, the CLI |
+| `test_cpu_jobs.py` | R36, CPU jobs end to end: the manifest's `needs`, a host's share for jobs, the task-only listing, the scope limits and the hidden systemd variables, the fit rule, the `stop` and `oom` contract scenarios (over real child processes, and over scripted ones for order and timing), the dispatcher's placement and run end, the CLI (the gateway's refusal is in `test_gateway_server.py`) |
 | `test_hosts.py` | `/api/tags`, `/api/ps`, `/api/show` parsing, the executor probe, HTTP failure modes → idle reasons (check 9) |
 | `interrupt_harness.py` | A real dispatcher process on a temp home with stubbed host and HTTP, for the R34 kill tests (a helper, not a test) |
 | `test_interrupt_dispatcher_kill.py` | R34, check 14: a SIGKILLed dispatcher's run recovers uncharged, then charged on the second crash (D-012); an orphaned harness exits |

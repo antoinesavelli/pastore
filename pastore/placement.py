@@ -109,6 +109,11 @@ def place(model: str, loads: Sequence[HostLoad]) -> str | None:
     return _first_fit(model, eligible) if loaded is None else loaded
 
 
+def over_share(host: Host, needs: Needs) -> bool:
+    """True when a CPU job could never start on the host: alone it is over the host's share for jobs (R36)."""
+    return needs.cpus > host.job_cpus or needs.mem_bytes > host.job_mem_gib * GIB
+
+
 def cpu_wait(
     host: Host, running: Sequence[Needs], needs: Needs, available: int, floor: int
 ) -> str | None:
