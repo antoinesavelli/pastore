@@ -1,0 +1,13 @@
+# Jobs pastore may run here; one is run only once listed in pastore's policy.yaml.
+version: 1
+tasks:
+  - id: tests
+    kind: test
+    argv: [.venv/bin/python, -m, pytest, -q, -p, "no:cacheprovider"]
+    cwd: .
+    env: {}
+    needs: {cpus: 2, mem_gib: 2}
+    timeout: 15m
+    resumable: true
+    # The exit code is the result: the job writes none, so its reader has nothing to check.
+    reader: {run: [.venv/bin/python, -c, "pass"]}

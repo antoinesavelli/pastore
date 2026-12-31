@@ -67,6 +67,7 @@ is `docs/STATUS.md`, and agent instructions are `AGENTS.md`.
 | `.githooks/` | `pre-commit` refuses credentials and `.githooks/refuse` paths (state databases, the dispatcher lock, the private `policy.yaml`); `pre-push` runs gitleaks over the whole history and refuses unpublished commits, file paths and tag messages that name a data disk of the machine (D-057, D-069) |
 | `.github/workflows/ci.yml` | `uv sync --locked`, ruff, ruff format, mypy, pytest on every push to `main` and every pull request |
 | `policy.example.yaml` | Placeholder policy and the human gate: hosts, the R21 source table, consumers, task+model pairs (`jobs:` holds the listed pairs), the optional `watch:` section of the foreign-workload watch, the optional `gateway_names:` list of host names callers may use for the gateway. Copy it to `policy.yaml` (private, gitignored); the gateway unit reads that file too |
+| `gpu-tasks.yaml` | pastore's own consumer manifest: its test suite as a CPU job (R36), run only once listed in `policy.yaml` |
 | `pyproject.toml` · `uv.lock` | Package, pinned runtime (PyYAML, aiohttp) and dev tools, ruff / mypy / pytest config · locked dependencies |
 | `pastore/` | Package; one line per module below, the module split is in `docs/DESIGN.md` §7 |
 | `pastore/cli.py` · `__main__.py` | Entry point: every subcommand (`status` marks a listed pair whose evidence file's sha256 changed as `evidence-changed`; `ack-workload` clears reviewed watch overlaps); the only place the real clock and host are bound |
