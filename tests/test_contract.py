@@ -53,7 +53,7 @@ def contract_for(tmp_path: Path, body: str, client_timeout: str = CLIENT_TIMEOUT
     handles: list[RunHandle] = []
 
     def start(*args: object) -> RunHandle:
-        handle = partial(start_run, wrap=lambda run_id, argv, timeout_s: list(argv))(*args)  # type: ignore[arg-type]
+        handle = partial(start_run, wrap=lambda run_id, argv, timeout_s, needs: list(argv))(*args)  # type: ignore[arg-type]
         handles.append(handle)
         return handle
 

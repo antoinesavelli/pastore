@@ -7,7 +7,8 @@ pastore (v5) is the manager, scheduler and watchdog for two Ollama hosts: the wo
 dispatcher run) and the executor (a second Ollama host, reached through a local forward). `pastore-gateway.service` is
 the Ollama front door on `:11434`: it orders every request by source (Reins > webui > Claude coding > corsu tests and
 activity > routine scheduled > batch). **Batch**, run by the dispatcher (`pastore.service`), is the background lane:
-resumable, model-heavy jobs that the owner listed as task+model pairs in `policy.yaml` `jobs:` with evidence and a
+resumable, model-heavy jobs that the owner listed as task+model pairs in `policy.yaml` `jobs:` with evidence (or CPU
+jobs, listed by task alone with the CPUs and memory they declare, R36) and a
 contract pass run 24 hours a day, each placed on a host where the model fits, one job per loaded model within the
 host's caps; otherwise it idles with a logged reason. `policy.yaml` holds the owner's real hosts, consumers and pairs, so
 it is private and gitignored; `policy.example.yaml` is the placeholder the repo ships (copy it to `policy.yaml`). Stack:
@@ -89,7 +90,7 @@ escalation* when stuck · *Skills fix themselves* if a skill misfires.
 | Area | Map |
 |---|---|
 | Repo layout, package modules, entry points | `README.md` |
-| Spec: what runs, the refinements R1 to R35, the acceptance checks | `docs/DESIGN.md` |
+| Spec: what runs, the refinements R1 to R36, the acceptance checks | `docs/DESIGN.md` |
 | Decisions and parked work (a new decision or a reversal adds a row in the same change) | `docs/DECISIONS.md` |
 | **Public status (phases, what is built, open items)** | `docs/STATUS.md` |
 | Agent topic files (`LOOP.md`, `CONVENTIONS.md`) | `README.md` (`docs/agents/` row) |
@@ -105,7 +106,8 @@ Each is pinned by the tests named (all under `tests/`); a new invariant without 
 | **Contract test required before listing**: `add` refuses, and the dispatcher refuses a listed task, without a passing `check --contract` for the task's current fingerprint | `test_cli.py::test_invariant_add_refuses_without_contract_pass`, `test_dispatcher.py::test_invariant_contract_pass_is_rechecked_by_the_dispatcher` |
 | **Never sudo**: no code path builds a command containing `sudo`, `pkexec` or a system (non-`--user`) systemd call | `test_invariants.py::test_invariant_never_sudo`, `test_runner.py::test_scope_argv_is_user_scope_in_heavy_jobs_slice`, `test_gateway_invariants.py::test_invariant_never_sudo_in_gateway` |
 | **Every idle period has a closed-list reason**: `no-ready-task`, `no-fit`, `driver-mismatch`, `ollama-down`, `executor-down`, `gpu-foreign:<proc>`, `low-memory`, `stopped` | `test_dispatcher.py::test_invariant_every_idle_period_has_a_closed_list_reason`, `test_invariants.py::test_invariant_idle_reasons_are_a_closed_list` |
-| **Driver mismatch refuses dispatch**: loaded module version ≠ installed `libnvidia-compute-580` upstream version, or `nvidia-smi` non-zero, starts nothing | `test_checks.py::test_invariant_driver_mismatch_refuses_dispatch`, `test_dispatcher.py::test_invariant_driver_mismatch_refuses_dispatch` |
+| **Driver mismatch refuses dispatch**: loaded module version ≠ installed `libnvidia-compute-580` upstream version, or `nvidia-smi` non-zero, starts no model job (a CPU job does not wait on the GPU, R36) | `test_checks.py::test_invariant_driver_mismatch_refuses_dispatch`, `test_dispatcher.py::test_invariant_driver_mismatch_refuses_dispatch` |
+| **A CPU job runs under the limits it declared**: its `needs` are `CPUQuota`, `MemoryMax` and `MemorySwapMax=0` on its scope, and its command starts without the way to the user's systemd (R36) | `test_cpu_jobs.py::test_invariant_a_cpu_job_scope_carries_its_limits`, `test_cpu_jobs.py::test_a_cpu_jobs_command_starts_without_the_way_to_the_users_systemd` |
 | **Scheduling decisions take an injected clock**: no `time.time()` / `datetime.now()` in decision code | `test_invariants.py::test_invariant_no_real_clock_in_decision_code`, `test_gateway_invariants.py::test_invariant_no_real_clock_in_gateway_decision_code` |
 | **The gateway loads no dispatcher-only module** (dispatcher, runner, cli, contract, checks, hosts, manifest, placement, workload_watch, run_end, tick_bound) **and opens `state.db` read-only, never creating it** (R20) | `test_gateway_invariants.py::test_invariant_gateway_imports_no_dispatcher_write_path`, `test_gateway_server.py::test_a_missing_state_db_is_not_created_by_the_lookup` |
 | **No module under `pastore/` (gateway included) builds an ssh command**; the executor is reached through `pastore-executor-link.service` (D-020, D-021, R26) | `test_invariants.py::test_invariant_never_ssh` |

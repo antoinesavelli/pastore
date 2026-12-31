@@ -20,6 +20,7 @@ IDLE_REASONS = (
 )
 TASK_EVENTS = ("refused", "reader-failed", "awaiting-review", "starved", "done", "failed")
 WORKSTATION = "workstation"
+GIB = 1024**3
 BASE_ENV_KEYS = ("PATH", "HOME", "LANG", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
 RUN_DIR_ENV = "PASTORE_RUN_DIR"
 SOURCE_KINDS = ("cgroup", "peer", "ancestor", "under")
@@ -54,6 +55,9 @@ class Host:
     max_models: int
     parallel: int
     context: int
+    # R36: the whole CPUs and GiB of memory CPU jobs may use on this host together; 0 is none.
+    job_cpus: int = 0
+    job_mem_gib: int = 0
 
 
 @dataclass(frozen=True)
@@ -74,12 +78,15 @@ class SourceRule:
 
 @dataclass(frozen=True)
 class Pair:
-    """One listed job (R29): a task `<consumer>/<id>`, the model it runs, and the evidence file the owner approved."""
+    """One listed job (R29): a task `<consumer>/<id>`, the model it runs, and the evidence file the owner approved.
+
+    A CPU job (R36) is listed by its task alone: no model (`""`), no evidence.
+    """
 
     task: str
-    model: str
-    evidence: Path
-    sha256: str
+    model: str = ""
+    evidence: Path | None = None
+    sha256: str = ""
 
 
 @dataclass(frozen=True)
@@ -144,6 +151,14 @@ class Ready:
 
 
 @dataclass(frozen=True)
+class Needs:
+    """What a CPU job may use (R36): whole CPUs and bytes of memory, both enforced on its scope."""
+
+    cpus: int
+    mem_bytes: int
+
+
+@dataclass(frozen=True)
 class TaskSpec:
     """One validated `gpu-tasks.yaml` entry, resolved against its consumer root."""
 
@@ -162,6 +177,8 @@ class TaskSpec:
     ready: Ready | None
     root: Path
     fingerprint: str
+    # Set for a CPU job, which has no model, `ollama_env` or `model_env` (R36).
+    needs: Needs | None = None
 
     @property
     def ref(self) -> str:

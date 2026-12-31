@@ -5,9 +5,11 @@
 # `workstation` is the host the gateway and the dispatcher run on; any other host is a second Ollama host reached at
 # its own URL. Each host's context is its Ollama's default context length in tokens; placement counts KV cache per slot
 # at it (D-041). Each host's vram_gib is the usable VRAM its Ollama reports, in GiB (D-050).
+# Optional on the workstation, both or neither: job_cpus and job_mem_gib, the whole CPUs and GiB of memory that CPU jobs
+# (tasks with `needs`) may use together (R36). Such a job is listed by its task alone: `- {task: "example/tests"}`.
 version: 2
 hosts:
-  workstation: {url: "http://127.0.0.1:11435", vram_gib: 20.0, max_models: 1, parallel: 1, context: 32768}
+  workstation: {url: "http://127.0.0.1:11435", vram_gib: 20.0, max_models: 1, parallel: 1, context: 32768, job_cpus: 4, job_mem_gib: 8}
   second: {url: "http://127.0.0.1:11436", vram_gib: 10.0, max_models: 1, parallel: 1, context: 8192}
 sources:
   - {level: batch, cgroup: ["pastore-*.scope"]}

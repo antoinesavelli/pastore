@@ -225,7 +225,7 @@ class Fleet:
             self.rig.hosts[row.host].url,
             model,
             env,
-            wrap=lambda _r, argv, _t: list(argv),
+            wrap=lambda _r, argv, _t, _n: list(argv),
         )
         job = cast(subprocess.Popen[bytes], handle.proc)
         self.kids.procs.append(job)

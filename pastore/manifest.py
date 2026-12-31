@@ -14,7 +14,16 @@ from pathlib import Path
 import yaml
 
 from pastore.policy_fields import CRAFTED, NoAliasLoader
-from pastore.spec import BASE_ENV_KEYS, RUN_DIR_ENV, Ready, RunReader, TaskSpec, ValidateReader
+from pastore.spec import (
+    BASE_ENV_KEYS,
+    GIB,
+    RUN_DIR_ENV,
+    Needs,
+    Ready,
+    RunReader,
+    TaskSpec,
+    ValidateReader,
+)
 
 ALLOWED_BARE = frozenset({"torra", "opencode"})
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
@@ -22,8 +31,10 @@ ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]*")
 DURATION = re.compile(r"([1-9][0-9]*)([smh])")
 UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600}
 TASK_KEYS = frozenset(
-    "id kind argv cwd env model models timeout ok_exit resumable ollama_env model_env reader ready".split()
+    "id kind argv cwd env model models timeout ok_exit resumable ollama_env model_env reader ready needs".split()
 )
+MODEL_KEYS = frozenset({"model", "models", "ollama_env", "model_env"})
+MAX_NEED = 1024
 RETIRED_RUN_DIR_ENV = "FUCONE_RUN_DIR"  # the retired R31 name: no longer set, still refused (D-045)
 RESERVED_ENV = frozenset({RUN_DIR_ENV, RETIRED_RUN_DIR_ENV})
 PASTORE_SETS = frozenset(BASE_ENV_KEYS) | RESERVED_ENV
@@ -127,6 +138,18 @@ def _models(raw: dict[str, object]) -> tuple[str, ...]:
     return tuple(items)
 
 
+def _needs(value: object) -> Needs:
+    if (
+        not isinstance(value, dict)
+        or set(value) != {"cpus", "mem_gib"}
+        or not all(type(v) is int and 0 < v <= MAX_NEED for v in value.values())
+    ):
+        raise ManifestError(
+            f"needs must be exactly cpus and mem_gib, each a whole number from 1 to {MAX_NEED}"
+        )
+    return Needs(value["cpus"], value["mem_gib"] * GIB)
+
+
 def _ok_exit(value: object) -> frozenset[int]:
     if value is None:
         return frozenset({0})
@@ -203,8 +226,11 @@ def _parse_task(
         errors.append(f"{tid}: kind must be a non-empty string")
     if raw.get("resumable") is not True:
         errors.append(f"{tid}: resumable must be literally true")
-    ollama_env = guard(lambda: _ollama_env(raw.get("ollama_env")), "")
-    model_env = guard(lambda: _model_env(raw.get("model_env"), ollama_env), "")
+    cpu = "needs" in raw  # R36: a CPU job has no model, so none of the model keys
+    if cpu and MODEL_KEYS & raw.keys():
+        errors.append(f"{tid}: a task with needs may not set {sorted(MODEL_KEYS & raw.keys())}")
+    ollama_env = "" if cpu else guard(lambda: _ollama_env(raw.get("ollama_env")), "")
+    model_env = "" if cpu else guard(lambda: _model_env(raw.get("model_env"), ollama_env), "")
     cwd = guard(lambda: _cwd(raw.get("cwd"), root), root)
     argv = guard(lambda: _argv(raw.get("argv"), "argv"), _NO_ARGV)
     if argv:
@@ -216,7 +242,7 @@ def _parse_task(
         argv=argv,
         cwd=cwd,
         env=guard(lambda: _env(raw.get("env"), ollama_env, model_env), {}),
-        models=guard(lambda: _models(raw), ()),
+        models=() if cpu else guard(lambda: _models(raw), ()),
         timeout_s=guard(lambda: parse_duration(raw.get("timeout")), 0),
         ok_exit=guard(lambda: _ok_exit(raw.get("ok_exit")), frozenset({0})),
         ollama_env=ollama_env,
@@ -225,6 +251,7 @@ def _parse_task(
         ready=guard(lambda: _ready(raw.get("ready"), cwd, root, which), None),
         root=root,
         fingerprint=guard(lambda: _fingerprint(raw, consumer, root), ""),
+        needs=guard(lambda: _needs(raw["needs"]), None) if cpu else None,
     )
 
 
