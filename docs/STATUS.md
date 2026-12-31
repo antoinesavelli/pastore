@@ -1,5 +1,8 @@
 # pastore: status
 
+**Stage: in use.** Detail: "Where it stands" below.
+**Stage history:** design 2026-10-24; building 2026-10-25; in use 2026-10-31
+
 Public status. Edit in place; decisions are in `docs/DECISIONS.md`, the spec in `docs/DESIGN.md`. The owner keeps an
 operations log (what is listed, what is live, dated runs) outside this repository.
 
