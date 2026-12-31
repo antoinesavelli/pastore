@@ -1,0 +1,632 @@
+{
+ "now": "2026-01-15T12:00:00+00:00",
+ "inputs": {
+  "hosts": [
+   {
+    "name": "workstation",
+    "vram_bytes": 25232932864,
+    "max_models": 1,
+    "job_cpus": 4,
+    "job_mem_bytes": 8589934592
+   },
+   {
+    "name": "executor",
+    "vram_bytes": 8160437862,
+    "max_models": 2,
+    "job_cpus": 0,
+    "job_mem_bytes": 0
+   }
+  ],
+  "state": {
+   "read_at": "2026-01-15T11:59:57+00:00",
+   "reason": "",
+   "value": {
+    "jobs": [
+     {
+      "ref": "demo/bench",
+      "model": "alpha:24b",
+      "status": "running",
+      "ready_since": "2026-01-15T11:45:00+00:00"
+     },
+     {
+      "ref": "demo/bench",
+      "model": "beta:8b",
+      "status": "pending",
+      "ready_since": "2026-01-15T11:50:00+00:00"
+     },
+     {
+      "ref": "demo/index",
+      "model": "embed:latest",
+      "status": "done",
+      "ready_since": null
+     },
+     {
+      "ref": "demo/tests",
+      "model": "",
+      "status": "running",
+      "ready_since": "2026-01-15T11:55:00+00:00",
+      "cpus": 2,
+      "mem_bytes": 2147483648
+     },
+     {
+      "ref": "other/tests",
+      "model": "",
+      "status": "pending",
+      "ready_since": "2026-01-15T11:58:00+00:00",
+      "cpus": 2,
+      "mem_bytes": 4294967296
+     },
+     {
+      "ref": "third/tests",
+      "model": "",
+      "status": "pending",
+      "ready_since": "2026-01-15T11:52:00+00:00",
+      "cpus": 1,
+      "mem_bytes": 1073741824
+     },
+     {
+      "ref": "fourth/tests",
+      "model": "",
+      "status": "blocked",
+      "ready_since": null,
+      "cpus": 2,
+      "mem_bytes": 2147483648
+     }
+    ],
+    "running": [
+     {
+      "run_id": "20260115T114500-1",
+      "ref": "demo/bench",
+      "model": "alpha:24b",
+      "host": "workstation",
+      "status": "running",
+      "started_at": "2026-01-15T11:45:00+00:00"
+     },
+     {
+      "run_id": "20260115T115500-2",
+      "ref": "demo/tests",
+      "model": "",
+      "host": "workstation",
+      "status": "running",
+      "started_at": "2026-01-15T11:55:00+00:00"
+     }
+    ],
+    "recent": [
+     {
+      "run_id": "20260115T110000-1",
+      "ref": "demo/index",
+      "model": "embed:latest",
+      "host": "executor",
+      "status": "done",
+      "started_at": "2026-01-15T11:00:00+00:00",
+      "ended_at": "2026-01-15T11:05:00+00:00"
+     }
+    ]
+   }
+  },
+  "calls": {
+   "read_at": "2026-01-15T11:59:57+00:00",
+   "reason": "",
+   "value": {
+    "workstation": {
+     "slots": 1,
+     "in_flight": 1,
+     "queued": {
+      "reins": 0,
+      "webui": 0,
+      "coding": 2,
+      "corsu": 0,
+      "routine": 1,
+      "batch": 0
+     },
+     "oldest_wait_s": 12.5
+    },
+    "executor": {
+     "slots": 4,
+     "in_flight": 0,
+     "queued": {
+      "reins": 0,
+      "webui": 0,
+      "coding": 0,
+      "corsu": 0,
+      "routine": 0,
+      "batch": 0
+     },
+     "oldest_wait_s": null
+    }
+   }
+  },
+  "models": {
+   "workstation": {
+    "read_at": "2026-01-15T11:59:57+00:00",
+    "reason": "",
+    "value": {
+     "loaded": {
+      "alpha:24b": 19434727014
+     },
+     "asks": {
+      "alpha:24b": 19434727014,
+      "beta:8b": 7730941132,
+      "embed:latest": 1503238553
+     }
+    }
+   },
+   "executor": {
+    "read_at": "2026-01-15T11:59:57+00:00",
+    "reason": "",
+    "value": {
+     "loaded": {
+      "embed:latest": 1395864371
+     },
+     "asks": {
+      "beta:8b": null,
+      "embed:latest": 1503238553
+     }
+    }
+   }
+  },
+  "usage": {
+   "workstation": {
+    "read_at": "2026-01-15T11:59:57+00:00",
+    "reason": "",
+    "value": {
+     "cpus": 9.4,
+     "cpu_count": 32,
+     "mem_used_bytes": 44023414784,
+     "mem_total_bytes": 64424509440,
+     "vram_used_bytes": 21045339750,
+     "vram_total_bytes": 25769803776
+    }
+   },
+   "executor": {
+    "read_at": null,
+    "reason": "not measured",
+    "value": null
+   }
+  },
+  "job_usage": {
+   "20260115T115500-2": {
+    "read_at": "2026-01-15T11:59:57+00:00",
+    "reason": "",
+    "value": {
+     "cpus": 0.9,
+     "mem_bytes": 429496729,
+     "active": true
+    }
+   }
+  },
+  "groups": [
+   {
+    "name": "watched-workload",
+    "host": "workstation",
+    "usage": {
+     "read_at": "2026-01-15T11:59:57+00:00",
+     "reason": "",
+     "value": {
+      "cpus": 3.1,
+      "mem_bytes": 12884901888,
+      "active": true
+     }
+    }
+   },
+   {
+    "name": "browser-tests.slice",
+    "host": "workstation",
+    "usage": {
+     "read_at": "2026-01-15T11:59:57+00:00",
+     "reason": "",
+     "value": {
+      "cpus": 4.0,
+      "mem_bytes": 6442450944,
+      "active": true
+     }
+    }
+   },
+   {
+    "name": "nightly-backup.service",
+    "host": "workstation",
+    "usage": {
+     "read_at": "2026-01-15T11:59:57+00:00",
+     "reason": "",
+     "value": {
+      "cpus": null,
+      "mem_bytes": null,
+      "active": false
+     }
+    }
+   },
+   {
+    "name": "coding sessions",
+    "host": "workstation",
+    "usage": {
+     "read_at": "2026-01-15T11:59:57+00:00",
+     "reason": "",
+     "value": {
+      "cpus": 1.2,
+      "mem_bytes": 9663676416,
+      "active": true
+     }
+    }
+   }
+  ],
+  "sample": true
+ },
+ "snapshot": {
+  "v": 1,
+  "at": "2026-01-15T12:00:00+00:00",
+  "sample": true,
+  "hosts": [
+   "workstation",
+   "executor"
+  ],
+  "bands": [
+   {
+    "id": "gpu",
+    "title": "GPU, model work",
+    "hosts": [
+     {
+      "host": "workstation",
+      "capacity": {
+       "vram_gib": 23.5,
+       "max_models": 1
+      },
+      "ask": {
+       "vram_gib": 18.1
+      },
+      "real": {
+       "vram_gib": 18.1,
+       "state": "current",
+       "read_at": "2026-01-15T11:59:57+00:00",
+       "reason": ""
+      },
+      "machine": {
+       "cpus": 9.4,
+       "cpus_note": "",
+       "cpu_count": 32,
+       "mem_used_gib": 41.0,
+       "mem_total_gib": 60.0,
+       "vram_used_gib": 19.6,
+       "vram_total_gib": 24.0,
+       "state": "current",
+       "read_at": "2026-01-15T11:59:57+00:00",
+       "reason": ""
+      },
+      "calls": {
+       "slots": 1,
+       "in_flight": 1,
+       "free": 0,
+       "queued": {
+        "reins": 0,
+        "webui": 0,
+        "coding": 2,
+        "corsu": 0,
+        "routine": 1,
+        "batch": 0
+       },
+       "oldest_wait_s": 12.5,
+       "single_calls": "not reported by the front door",
+       "state": "current",
+       "read_at": "2026-01-15T11:59:57+00:00",
+       "reason": ""
+      },
+      "models": [
+       {
+        "name": "alpha:24b",
+        "ask_gib": 18.1,
+        "real_gib": 18.1
+       }
+      ],
+      "running": [
+       {
+        "run_id": "20260115T114500-1",
+        "ref": "demo/bench",
+        "model": "alpha:24b",
+        "host": "workstation",
+        "status": "running",
+        "started_at": "2026-01-15T11:45:00+00:00",
+        "ended_at": null,
+        "ask": {
+         "vram_gib": 18.1
+        },
+        "real": {
+         "vram_gib": 18.1
+        }
+       }
+      ]
+     },
+     {
+      "host": "executor",
+      "capacity": {
+       "vram_gib": 7.6,
+       "max_models": 2
+      },
+      "ask": {
+       "vram_gib": 1.4
+      },
+      "real": {
+       "vram_gib": 1.3,
+       "state": "current",
+       "read_at": "2026-01-15T11:59:57+00:00",
+       "reason": ""
+      },
+      "machine": {
+       "cpus": null,
+       "cpus_note": "",
+       "cpu_count": null,
+       "mem_used_gib": null,
+       "mem_total_gib": null,
+       "vram_used_gib": null,
+       "vram_total_gib": null,
+       "state": "unread",
+       "read_at": null,
+       "reason": "not measured"
+      },
+      "calls": {
+       "slots": 4,
+       "in_flight": 0,
+       "free": 4,
+       "queued": {
+        "reins": 0,
+        "webui": 0,
+        "coding": 0,
+        "corsu": 0,
+        "routine": 0,
+        "batch": 0
+       },
+       "oldest_wait_s": null,
+       "single_calls": "not reported by the front door",
+       "state": "current",
+       "read_at": "2026-01-15T11:59:57+00:00",
+       "reason": ""
+      },
+      "models": [
+       {
+        "name": "embed:latest",
+        "ask_gib": 1.4,
+        "real_gib": 1.3
+       }
+      ],
+      "running": []
+     }
+    ],
+    "waiting": [
+     {
+      "ref": "demo/bench",
+      "model": "beta:8b",
+      "ready_since": "2026-01-15T11:50:00+00:00",
+      "ask": {
+       "workstation": {
+        "vram_gib": 7.2
+       },
+       "executor": {
+        "vram_gib": null
+       }
+      }
+     }
+    ],
+    "other": [
+     {
+      "ref": "demo/index",
+      "model": "embed:latest",
+      "status": "done"
+     }
+    ]
+   },
+   {
+    "id": "cpu",
+    "title": "CPU + memory, tests and features",
+    "hosts": [
+     {
+      "host": "workstation",
+      "capacity": {
+       "cpus": 4,
+       "mem_gib": 8.0
+      },
+      "ask": {
+       "cpus": 2,
+       "mem_gib": 2.0
+      },
+      "real": {
+       "cpus": 0.9,
+       "mem_gib": 0.4
+      },
+      "machine": {
+       "cpus": 9.4,
+       "cpus_note": "",
+       "cpu_count": 32,
+       "mem_used_gib": 41.0,
+       "mem_total_gib": 60.0,
+       "vram_used_gib": 19.6,
+       "vram_total_gib": 24.0,
+       "state": "current",
+       "read_at": "2026-01-15T11:59:57+00:00",
+       "reason": ""
+      },
+      "running": [
+       {
+        "run_id": "20260115T115500-2",
+        "ref": "demo/tests",
+        "model": "",
+        "host": "workstation",
+        "status": "running",
+        "started_at": "2026-01-15T11:55:00+00:00",
+        "ended_at": null,
+        "ask": {
+         "cpus": 2,
+         "mem_gib": 2.0
+        },
+        "real": {
+         "cpus": 0.9,
+         "cpus_note": "",
+         "mem_gib": 0.4,
+         "state": "current",
+         "read_at": "2026-01-15T11:59:57+00:00",
+         "reason": ""
+        }
+       }
+      ]
+     },
+     {
+      "host": "executor",
+      "capacity": {
+       "cpus": 0,
+       "mem_gib": 0.0
+      },
+      "ask": {
+       "cpus": 0,
+       "mem_gib": 0.0
+      },
+      "real": {
+       "cpus": 0,
+       "mem_gib": 0.0
+      },
+      "machine": {
+       "cpus": null,
+       "cpus_note": "",
+       "cpu_count": null,
+       "mem_used_gib": null,
+       "mem_total_gib": null,
+       "vram_used_gib": null,
+       "vram_total_gib": null,
+       "state": "unread",
+       "read_at": null,
+       "reason": "not measured"
+      },
+      "running": []
+     }
+    ],
+    "waiting": [
+     {
+      "ref": "third/tests",
+      "model": "",
+      "ready_since": "2026-01-15T11:52:00+00:00",
+      "ask": {
+       "cpus": 1,
+       "mem_gib": 1.0
+      }
+     },
+     {
+      "ref": "other/tests",
+      "model": "",
+      "ready_since": "2026-01-15T11:58:00+00:00",
+      "ask": {
+       "cpus": 2,
+       "mem_gib": 4.0
+      }
+     }
+    ],
+    "other": [
+     {
+      "ref": "fourth/tests",
+      "model": "",
+      "status": "blocked"
+     }
+    ]
+   },
+   {
+    "id": "outside",
+    "title": "Outside pastore (view only)",
+    "hosts": [
+     {
+      "host": "workstation",
+      "groups": [
+       {
+        "name": "watched-workload",
+        "cpus": 3.1,
+        "cpus_note": "",
+        "mem_gib": 12.0,
+        "active": true,
+        "state": "current",
+        "read_at": "2026-01-15T11:59:57+00:00",
+        "reason": ""
+       },
+       {
+        "name": "browser-tests.slice",
+        "cpus": 4.0,
+        "cpus_note": "",
+        "mem_gib": 6.0,
+        "active": true,
+        "state": "current",
+        "read_at": "2026-01-15T11:59:57+00:00",
+        "reason": ""
+       },
+       {
+        "name": "nightly-backup.service",
+        "cpus": null,
+        "cpus_note": "needs a second reading",
+        "mem_gib": null,
+        "active": false,
+        "state": "current",
+        "read_at": "2026-01-15T11:59:57+00:00",
+        "reason": ""
+       },
+       {
+        "name": "coding sessions",
+        "cpus": 1.2,
+        "cpus_note": "",
+        "mem_gib": 9.0,
+        "active": true,
+        "state": "current",
+        "read_at": "2026-01-15T11:59:57+00:00",
+        "reason": ""
+       }
+      ]
+     },
+     {
+      "host": "executor",
+      "groups": []
+     }
+    ]
+   }
+  ],
+  "sources": [
+   {
+    "name": "state",
+    "state": "current",
+    "read_at": "2026-01-15T11:59:57+00:00",
+    "reason": ""
+   },
+   {
+    "name": "calls",
+    "state": "current",
+    "read_at": "2026-01-15T11:59:57+00:00",
+    "reason": ""
+   },
+   {
+    "name": "models:workstation",
+    "state": "current",
+    "read_at": "2026-01-15T11:59:57+00:00",
+    "reason": ""
+   },
+   {
+    "name": "usage:workstation",
+    "state": "current",
+    "read_at": "2026-01-15T11:59:57+00:00",
+    "reason": ""
+   },
+   {
+    "name": "models:executor",
+    "state": "current",
+    "read_at": "2026-01-15T11:59:57+00:00",
+    "reason": ""
+   },
+   {
+    "name": "usage:executor",
+    "state": "unread",
+    "read_at": null,
+    "reason": "not measured"
+   }
+  ],
+  "recent": [
+   {
+    "run_id": "20260115T110000-1",
+    "ref": "demo/index",
+    "model": "embed:latest",
+    "host": "executor",
+    "status": "done",
+    "started_at": "2026-01-15T11:00:00+00:00",
+    "ended_at": "2026-01-15T11:05:00+00:00"
+   }
+  ]
+ }
+}
