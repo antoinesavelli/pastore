@@ -9,6 +9,8 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import pytest
+
 from pastore.dashboard import shapes
 from pastore.dashboard.shapes import (
     CURRENT,
@@ -20,6 +22,7 @@ from pastore.dashboard.shapes import (
     STALE,
     UNREAD,
     CallQueue,
+    Group,
     GroupUsage,
     HostCaps,
     HostModels,
@@ -36,6 +39,10 @@ from tests import dashboard_fixtures as fixtures
 NOW = datetime(2026, 1, 15, 12, 0, tzinfo=UTC)
 WS, EX = "workstation", "executor"
 HOSTS = (HostCaps(WS, 24 * GIB, 1, 4, 8 * GIB), HostCaps(EX, 8 * GIB, 2))
+
+
+def _iso(at: datetime | None) -> str | None:
+    return None if at is None else at.isoformat()
 
 
 def ago(seconds: float) -> datetime:
@@ -146,8 +153,39 @@ def test_a_host_ask_is_unknown_when_one_held_model_ask_is_unknown() -> None:
     gpu = host(snapshot, "gpu", WS)
     assert gpu["ask"] == {"vram_gib": None}
     assert gpu["real"]["vram_gib"] == 10.0
-    assert gpu["running"][0]["ask"] == {"vram_gib": None}
+    assert gpu["running"][0]["ask"] == {"vram_gib": None, "estimate_gib": None}
     assert gpu["running"][0]["real"] == {"vram_gib": None}
+
+
+def test_a_loaded_model_shows_its_estimate_beside_what_is_counted_and_used() -> None:
+    run = Run("r1", "demo/bench", "a:1", WS, "running", ago(60))
+    models = HostModels({"a:1": 10 * GIB}, {"a:1": 11 * GIB}, {"a:1": 9 * GIB})
+    snapshot = build_snapshot(
+        inputs(state=Reading(StateView((), (run,)), ago(1)), models={WS: Reading(models, ago(1))}),
+        NOW,
+    )
+    gpu = host(snapshot, "gpu", WS)
+    assert gpu["models"] == [
+        {"name": "a:1", "estimate_gib": 9.0, "ask_gib": 11.0, "real_gib": 10.0}
+    ]
+    assert gpu["running"][0]["ask"] == {"vram_gib": 11.0, "estimate_gib": 9.0}
+
+
+@pytest.mark.parametrize(("silent_s", "up"), [(1, True), (60, True), (61, False), (None, False)])
+def test_a_dispatcher_silent_for_over_60_s_is_shown_as_not_running(
+    silent_s: int | None, up: bool
+) -> None:
+    """Its `running` rows stay in the database when it dies, so the page must not show them as live without saying so."""
+    read = ago(2)
+    beat = None if silent_s is None else read - timedelta(seconds=silent_s)
+    view = StateView((), (), (), beat, "no-fit")
+    snapshot = build_snapshot(inputs(state=Reading(view, read)), NOW)
+    assert snapshot["dispatcher"] == {"up": up, "heartbeat": _iso(beat), "idle": "no-fit"}
+
+
+def test_the_dispatchers_state_is_not_known_when_the_job_list_was_not_read() -> None:
+    snapshot = build_snapshot(inputs(state=Reading[StateView](reason="not found")), NOW)
+    assert snapshot["dispatcher"] == {"up": None, "heartbeat": None, "idle": ""}
 
 
 def test_a_job_is_compared_with_its_own_scope_never_with_the_machine() -> None:
@@ -206,12 +244,29 @@ def test_a_first_reading_has_no_cpu_figure_and_says_it_needs_a_second() -> None:
         4.0,
     )
     assert host(snapshot, "cpu", EX)["machine"]["cpus_note"] == ""
+    groups = tuple(
+        Group(name, WS, Reading(GroupUsage(None, mem, active=mem is not None), ago(1)))
+        for name, mem in (("started", GIB), ("stopped", None))
+    )
+    shown = host(build_snapshot(inputs(groups=groups), NOW), "outside", WS)["groups"]
+    assert [(g["name"], g["cpus_note"]) for g in shown] == [
+        ("started", NEEDS_SECOND),
+        ("stopped", ""),
+    ]
 
 
 def test_unread_state_shows_no_job_and_says_so_in_the_sources() -> None:
     lost = Reading[StateView](reason="state.db: unable to open")
     snapshot = build_snapshot(inputs(state=lost), NOW)
     assert band(snapshot, "cpu")["waiting"] == [] and snapshot["recent"] == []
+    cpu = host(snapshot, "cpu", WS)
+    assert cpu["ask"] == {"cpus": None, "mem_gib": None} == cpu["real"]
+    assert cpu["running"] == []
+    loaded = HostModels({"a:1": GIB}, {"a:1": GIB})
+    gpu = host(
+        build_snapshot(inputs(state=lost, models={WS: Reading(loaded, ago(1))}), NOW), "gpu", WS
+    )
+    assert gpu["ask"] == {"vram_gib": None} and gpu["real"]["vram_gib"] == 1.0
     assert snapshot["sources"][0] == {
         "name": "state",
         "state": UNREAD,

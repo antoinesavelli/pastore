@@ -10,6 +10,7 @@ from pastore.dashboard.shapes import (
     BAND_TITLES,
     CPU,
     CURRENT,
+    DISPATCHER_SILENT_AFTER,
     GIB,
     GPU,
     NEEDS_SECOND,
@@ -35,6 +36,8 @@ from pastore.dashboard.shapes import (
 )
 
 EMPTY = StateView((), ())
+NO_JOB = Job("", "", "")  # a job whose needs are not known
+NO_USE = GroupUsage(None, None)  # a scope that was not read
 
 
 def _gib(value: int | None) -> float | None:
@@ -46,8 +49,10 @@ def _cpus(value: float | None) -> float | None:
 
 
 def _cpus_note(use: HostUsage | GroupUsage | None) -> str:
-    """Why a read source shows no CPU figure yet: CPU use is the change between two readings."""
-    return NEEDS_SECOND if use is not None and use.cpus is None else ""
+    """Why a read source shows no CPU figure yet: CPU use is the change between two readings; a group that is not running waits for none."""
+    if use is None or use.cpus is not None or (isinstance(use, GroupUsage) and not use.active):
+        return ""
+    return NEEDS_SECOND
 
 
 def _iso(at: datetime | None) -> str | None:
@@ -122,17 +127,19 @@ def _run_fields(run: Run) -> dict[str, object]:
     }
 
 
-def _gpu_host(caps: HostCaps, inputs: Inputs, view: StateView, now: datetime) -> dict[str, object]:
+def _gpu_host(
+    caps: HostCaps, inputs: Inputs, view: StateView | None, now: datetime
+) -> dict[str, object]:
     """One host of the GPU band: the card, the loaded models, the model jobs running there, the call counts."""
     reading = inputs.models.get(caps.name)
     models = reading.value if reading and reading.value else HostModels({}, {})
-    runs = [run for run in view.running if run.host == caps.name and run.model]
+    runs = [run for run in (view or EMPTY).running if run.host == caps.name and run.model]
     held = dict.fromkeys([*models.loaded, *(run.model for run in runs)])
     known = reading is not None and reading.value is not None
     return {
         "host": caps.name,
         "capacity": {"vram_gib": _gib(caps.vram_bytes), "max_models": caps.max_models},
-        "ask": {"vram_gib": _gib(_ask_sum(models, held)) if known else None},
+        "ask": {"vram_gib": _gib(_ask_sum(models, held)) if known and view else None},
         "real": {
             "vram_gib": _gib(sum(models.loaded.values())) if known else None,
             **_stamp(reading, now),
@@ -140,13 +147,21 @@ def _gpu_host(caps: HostCaps, inputs: Inputs, view: StateView, now: datetime) ->
         "machine": _machine(inputs, caps.name, now),
         "calls": _calls(inputs.calls, caps.name, now),
         "models": [
-            {"name": name, "ask_gib": _gib(models.asks.get(name)), "real_gib": _gib(size)}
+            {
+                "name": name,
+                "estimate_gib": _gib(models.estimates.get(name)),
+                "ask_gib": _gib(models.asks.get(name)),
+                "real_gib": _gib(size),
+            }
             for name, size in models.loaded.items()
         ],
         "running": [
             {
                 **_run_fields(run),
-                "ask": {"vram_gib": _gib(models.asks.get(run.model))},
+                "ask": {
+                    "vram_gib": _gib(models.asks.get(run.model)),
+                    "estimate_gib": _gib(models.estimates.get(run.model)),
+                },
                 "real": {"vram_gib": _gib(models.loaded.get(run.model))},
             }
             for run in runs
@@ -173,37 +188,49 @@ def _job_real(reading: Reading[GroupUsage] | None, now: datetime) -> dict[str, o
     }
 
 
-def _cpu_host(caps: HostCaps, inputs: Inputs, view: StateView, now: datetime) -> dict[str, object]:
-    """One host of the CPU band: the share for jobs, the CPU jobs running there with each one's own use."""
-    needs = {job.ref: job for job in view.jobs if not job.model}
-    runs = [run for run in view.running if run.host == caps.name and not run.model]
-    jobs = [needs.get(run.ref) for run in runs]
+def _cpu_host(
+    caps: HostCaps, inputs: Inputs, view: StateView | None, now: datetime
+) -> dict[str, object]:
+    """One host of the CPU band: the share for jobs, the CPU jobs running there with each one's own use; an unread job list makes the sums unknown, not 0."""
+    known = view or EMPTY
+    needs = {job.ref: job for job in known.jobs if not job.model}
+    runs = [run for run in known.running if run.host == caps.name and not run.model]
+    jobs = [needs.get(run.ref, NO_JOB) for run in runs]
     used = [inputs.job_usage.get(run.run_id) for run in runs]
-    values = [reading.value if reading else None for reading in used]
+    asked = [NO_JOB] if view is None else jobs
+    uses = [NO_USE] if view is None else [_use(reading) for reading in used]
     return {
         "host": caps.name,
         "capacity": {"cpus": caps.job_cpus, "mem_gib": _gib(caps.job_mem_bytes)},
-        "ask": {
-            "cpus": _total(job.cpus if job else None for job in jobs),
-            "mem_gib": _gib_sum(job.mem_bytes if job else None for job in jobs),
-        },
-        "real": {
-            "cpus": _cpus(_total(use.cpus if use else None for use in values)),
-            "mem_gib": _gib_sum(use.mem_bytes if use else None for use in values),
-        },
+        **_cpu_sums(asked, uses),
         "machine": _machine(inputs, caps.name, now),
         "running": [
             {
                 **_run_fields(run),
-                "ask": {
-                    "cpus": job.cpus if job else None,
-                    "mem_gib": _gib(job.mem_bytes if job else None),
-                },
+                "ask": {"cpus": job.cpus, "mem_gib": _gib(job.mem_bytes)},
                 "real": _job_real(reading, now),
             }
             for run, job, reading in zip(runs, jobs, used, strict=True)
         ],
     }
+
+
+def _cpu_sums(asked: list[Job], uses: list[GroupUsage]) -> dict[str, object]:
+    """What the jobs ask together and use together; either sum is unknown when one part is."""
+    return {
+        "ask": {
+            "cpus": _total(job.cpus for job in asked),
+            "mem_gib": _gib_sum(job.mem_bytes for job in asked),
+        },
+        "real": {
+            "cpus": _cpus(_total(use.cpus for use in uses)),
+            "mem_gib": _gib_sum(use.mem_bytes for use in uses),
+        },
+    }
+
+
+def _use(reading: Reading[GroupUsage] | None) -> GroupUsage:
+    return (reading.value if reading else None) or NO_USE
 
 
 def _gib_sum(values: Iterable[int | None]) -> float | None:
@@ -232,7 +259,7 @@ def _other(view: StateView, cpu: bool) -> list[dict[str, object]]:
     ]
 
 
-def _gpu_band(inputs: Inputs, view: StateView, now: datetime) -> dict[str, object]:
+def _gpu_band(inputs: Inputs, view: StateView | None, now: datetime) -> dict[str, object]:
     asks = {
         name: reading.value.asks
         for name, reading in inputs.models.items()
@@ -252,13 +279,13 @@ def _gpu_band(inputs: Inputs, view: StateView, now: datetime) -> dict[str, objec
                     for caps in inputs.hosts
                 },
             }
-            for job in _waiting(view, cpu=False)
+            for job in _waiting(view or EMPTY, cpu=False)
         ],
-        "other": _other(view, cpu=False),
+        "other": _other(view or EMPTY, cpu=False),
     }
 
 
-def _cpu_band(inputs: Inputs, view: StateView, now: datetime) -> dict[str, object]:
+def _cpu_band(inputs: Inputs, view: StateView | None, now: datetime) -> dict[str, object]:
     return {
         "id": CPU,
         "title": BAND_TITLES[CPU],
@@ -270,9 +297,9 @@ def _cpu_band(inputs: Inputs, view: StateView, now: datetime) -> dict[str, objec
                 "ready_since": _iso(job.ready_since),
                 "ask": {"cpus": job.cpus, "mem_gib": _gib(job.mem_bytes)},
             }
-            for job in _waiting(view, cpu=True)
+            for job in _waiting(view or EMPTY, cpu=True)
         ],
-        "other": _other(view, cpu=True),
+        "other": _other(view or EMPTY, cpu=True),
     }
 
 
@@ -313,19 +340,30 @@ def _sources(inputs: Inputs, now: datetime) -> list[dict[str, object]]:
     return rows
 
 
+def _dispatcher(state: Reading[StateView]) -> dict[str, object]:
+    """Whether the dispatcher showed life within DISPATCHER_SILENT_AFTER before the read; not known when the job list was not read."""
+    view = state.value
+    if view is None or state.read_at is None:
+        return {"up": None, "heartbeat": None, "idle": ""}
+    beat = view.beat
+    up = beat is not None and state.read_at - beat <= DISPATCHER_SILENT_AFTER
+    return {"up": up, "heartbeat": _iso(beat), "idle": view.idle}
+
+
 def build_snapshot(inputs: Inputs, now: datetime) -> Snapshot:
     """The one JSON-ready document the page draws; it holds names and numbers only."""
-    view = inputs.state.value or EMPTY
+    view = inputs.state.value
     return {
         "v": SNAPSHOT_VERSION,
         "at": _iso(now),
         "sample": inputs.sample,
         "hosts": [caps.name for caps in inputs.hosts],
+        "dispatcher": _dispatcher(inputs.state),
         "bands": [
             _gpu_band(inputs, view, now),
             _cpu_band(inputs, view, now),
             _outside_band(inputs, now),
         ],
         "sources": _sources(inputs, now),
-        "recent": [_run_fields(run) for run in view.recent],
+        "recent": [_run_fields(run) for run in (view or EMPTY).recent],
     }

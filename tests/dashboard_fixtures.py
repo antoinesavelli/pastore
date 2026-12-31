@@ -55,6 +55,8 @@ def _state(raw: Mapping[str, Any]) -> StateView:
         tuple(_job(job) for job in raw["jobs"]),
         tuple(_run(run) for run in raw["running"]),
         tuple(_run(run) for run in raw.get("recent", [])),
+        datetime.fromisoformat(raw["heartbeat"]) if raw.get("heartbeat") else None,
+        raw.get("idle", ""),
     )
 
 
