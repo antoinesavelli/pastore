@@ -9,6 +9,8 @@ from datetime import datetime, timedelta
 
 SNAPSHOT_VERSION = 1
 STALE_AFTER = timedelta(seconds=30)
+DISPATCHER_SILENT_AFTER = timedelta(seconds=60)  # as `pastore status` judges it
+UNSEEN = "unseen"  # a listed pair the dispatcher has not taken up, as `pastore status` words it
 GIB = 1024**3
 
 GPU, CPU, OUTSIDE = "gpu", "cpu", "outside"
@@ -73,11 +75,13 @@ class Run:
 
 @dataclass(frozen=True)
 class StateView:
-    """What `state.db` and the policy say: every listed job, the running runs, the latest ended runs (newest first)."""
+    """What `state.db` and the policy say: every listed job, the running runs, the latest ended runs (newest first), the dispatcher's last heartbeat and idle reason."""
 
     jobs: tuple[Job, ...]
     running: tuple[Run, ...]
     recent: tuple[Run, ...] = ()
+    beat: datetime | None = None
+    idle: str = ""
 
 
 @dataclass(frozen=True)
@@ -92,10 +96,11 @@ class CallQueue:
 
 @dataclass(frozen=True)
 class HostModels:
-    """One host's model server: graphics memory per loaded model, and the ask per model known there (None: unknown)."""
+    """One host's model server: graphics memory per loaded model, each model's need as the dispatcher counts it (measured once loaded), and its estimate alone (None: unknown)."""
 
     loaded: Mapping[str, int]
     asks: Mapping[str, int | None]
+    estimates: Mapping[str, int | None] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

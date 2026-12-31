@@ -302,6 +302,10 @@ def test_job_and_run_rows_round_trip_and_checks_hold(paths: StatePaths) -> None:
     assert state.get_run("r1") == done and state.last_run(REF, "m-b") == done
     assert state.last_run(REF, "m-a") is None
     assert state.runs_with_status("ok") == [done] and state.runs_with_status("running") == []
+    later = replace(run, run_id="r2", status="failed", ended_at="end2")
+    state.insert_run(later)
+    state.insert_run(replace(run, run_id="r3"))
+    assert state.ended_runs(5) == [later, done] and state.ended_runs(1) == [later]
     with pytest.raises(StateError, match="no run"):
         state.update_run(RunRow("ghost", "x", "m-a", HOST, "fp", "ok", "t"))
     state.close()
