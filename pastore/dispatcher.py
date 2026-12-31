@@ -407,14 +407,15 @@ class Dispatcher(CriticalSections):
     def _place_ready(
         self, now: datetime, policy: Policy, ready: list[Unit], forced: Unit | None
     ) -> tuple[int, str]:
-        """Start the ready CPU jobs and the model jobs, which alone wait on the GPU and Ollama checks (R36), the kind `run-now` asked for first (R16); the starts attempted and why a unit left waiting waits."""
+        """Start the ready CPU jobs, then the model jobs, which alone wait on the GPU and Ollama checks (R36); the starts attempted and why a unit left waiting waits.
+
+        CPU jobs go first whatever `run-now` asked for: placed after the model jobs they would wait on the
+        host reads, which can overrun the tick.
+        """
         cpu = [(unit, needs) for unit in ready if (needs := unit[0].needs) is not None]
         models = [unit for unit in ready if unit[0].needs is None]
-        model_first = forced is not None and forced[0].needs is None
-        placed, held = self._place_models(now, policy, models, forced) if model_first else (0, None)
         started, reason = self._place_cpu(now, policy.hosts[WORKSTATION], cpu, forced)
-        if not model_first:
-            placed, held = self._place_models(now, policy, models, forced)
+        placed, held = self._place_models(now, policy, models, forced)
         return placed + started, reason if held is None else held
 
     def _place_models(

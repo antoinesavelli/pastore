@@ -47,6 +47,7 @@ from pastore.runner import (
 )
 from pastore.spec import GIB, WORKSTATION, Host, Needs, Pair, TaskSpec
 from pastore.state import open_state
+from pastore.tick_bound import TICK_BOUND_S, TickOverrun
 from tests.fakes import RecordingRunner
 from tests.test_cli import MODEL as CLI_MODEL
 from tests.test_cli import TASK, Env
@@ -633,7 +634,7 @@ class Ticking:
 
 
 class Scripted:
-    """The CPU contract over no process at all: scripted polls, a Ticking clock, and a runner with scripted exit codes (per call, the last repeating) and outputs by systemctl verb.
+    """The CPU contract over no process at all: scripted polls (a stopped job then reads as ended), a Ticking clock, and a runner with scripted exit codes (per call, the last repeating), outputs and seconds taken (`slow`) by systemctl verb.
 
     `log` holds, per scenario, each start, sleep, verb and handle stop in order; `began` the clock at each start.
     """
@@ -648,6 +649,7 @@ class Scripted:
         stopped: int = -15,
         timeout_s: int = 3600,
         late_result: bool = False,
+        slow: Mapping[str, int] | None = None,
     ) -> None:
         self.codes, self.outs = dict(codes or {}), dict(outs or {})
         self.log: list[list[str]] = []
@@ -667,6 +669,7 @@ class Scripted:
                 scripted.log[-1].append("handle.stop")
                 if late_result:
                     (scripted.out / "late.json").write_text("{}")
+                self.codes = [stopped]
                 return stopped
 
         def start(_spec: TaskSpec, run_dir: RunDir, *_args: object) -> Handle:
@@ -680,6 +683,8 @@ class Scripted:
             verb = argv[2] if argv[0] == "systemctl" else argv[0]
             self.log[-1].append(verb)
             self.calls.append(list(argv))
+            for _ in range((slow or {}).get(verb, 0)):
+                clock()  # the call took this many seconds
             left = self.left.get(verb, [0])
             code = left.pop(0) if len(left) > 1 else left[0]
             return subprocess.CompletedProcess(argv, code, self.outs.get(verb, ""), "")
@@ -731,18 +736,22 @@ def test_an_ok_end_is_judged_a_moment_later_by_what_systemd_says_of_the_scope(
     assert made.log[0] == ["start", "sleep", "is-active", *record, "kill", "reset-failed"]
 
 
-def test_the_wait_after_the_squeeze_ends_at_the_time_cap_less_the_time_before_the_cut(
-    tmp_path: Path,
+@pytest.mark.parametrize(("squeeze_s", "sleeps"), [(0, 4), (2, 2), (9, 1)])
+def test_the_wait_after_the_squeeze_ends_at_the_time_cap_counted_from_the_jobs_start(
+    tmp_path: Path, squeeze_s: int, sleeps: int
 ) -> None:
-    made = Scripted(tmp_path, [None], timeout_s=5)
+    """On this clock the cut comes 4 s after the start, so a cap of 8 s leaves 4 s, less what the squeeze call took."""
+    made = Scripted(tmp_path, [None], timeout_s=8, slow={"set-property": squeeze_s})
     oom = made.result.scenarios[1]
     assert (oom.timed_out, oom.passed) == (True, True)
-    assert made.log[1].count("sleep") == 3  # one in the 2 s before the cut, two in the 3 s left
+    # One before the cut, then one a second while time is left.
+    assert made.log[1].count("sleep") == sleeps
 
 
-def test_the_scope_is_stopped_and_forgotten_when_the_harness_is_interrupted(
+def test_the_job_is_stopped_and_its_scope_forgotten_when_the_harness_is_interrupted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The job's own handle is stopped too: interrupted early, it may not have its scope yet."""
     made: list[Scripted] = []
 
     class Interrupted(Scripted):
@@ -756,7 +765,7 @@ def test_the_scope_is_stopped_and_forgotten_when_the_harness_is_interrupted(
     monkeypatch.setattr(contract, "_ended", interrupt)
     with pytest.raises(KeyboardInterrupt):
         Interrupted()
-    assert made[0].log == [["start", "kill", "reset-failed"]]
+    assert made[0].log == [["start", "handle.stop", "kill", "reset-failed"]]
 
 
 @pytest.mark.parametrize(
@@ -842,20 +851,33 @@ def test_a_run_now_of_a_cpu_job_starts_it_and_is_then_dropped(tmp_path: Path) ->
     assert rig.events("refused") == []  # the GPU check is no refusal of a CPU job's run-now
 
 
-@pytest.mark.parametrize(
-    ("forced", "order"),
-    [(None, ["", MODEL]), (("c/m", MODEL), [MODEL, ""]), (("c/t", ""), ["", MODEL])],
-)
-def test_a_model_jobs_run_now_starts_before_the_ready_cpu_jobs(
-    tmp_path: Path, forced: tuple[str, str] | None, order: list[str]
+@pytest.mark.parametrize("forced", [None, ("c/m", MODEL), ("c/t", "")])
+def test_the_ready_cpu_jobs_start_first_whatever_run_now_asked_for(
+    tmp_path: Path, forced: tuple[str, str] | None
 ) -> None:
     specs = [task(tmp_path, "m"), cpu_task(tmp_path)]
-    rig = Rig(tmp_path, specs, [("c/t", ""), "c/m"], hosts=SHARE)
+    rig = Rig(tmp_path, specs, ["c/m", ("c/t", "")], hosts=SHARE)
     rig.next_codes = [None]
     if forced is not None:
         rig.state.request_run_now(*forced)
     rig.tick()
-    assert rig.start_models == order
+    assert rig.start_models == ["", MODEL]
+    assert rig.state.run_now_requested() is None
+
+
+def test_a_cpu_job_starts_though_the_host_reads_for_a_model_run_now_overrun_the_tick(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R36: a CPU job waits on nothing of the GPU side, a model job's pending `run-now` included."""
+    specs = [task(tmp_path, "m"), cpu_task(tmp_path)]
+    rig = Rig(tmp_path, specs, ["c/m", ("c/t", "")], hosts=SHARE)
+    rig.next_codes = [None]
+    rig.state.request_run_now("c/m", MODEL)
+    monkeypatch.setattr(rig.d, "_read_hosts", lambda *_args: rig.d.overrun(TICK_BOUND_S))
+    with pytest.raises(TickOverrun):
+        rig.tick()
+    assert rig.start_models == [""]
+    assert rig.state.run_now_requested() == ("c/m", MODEL)  # still asked for at the next tick
 
 
 def test_a_cpu_job_that_could_not_start_holds_no_share(tmp_path: Path) -> None:
@@ -871,6 +893,21 @@ def test_a_cpu_job_that_could_not_start_holds_no_share(tmp_path: Path) -> None:
     rig.tick()
     assert [e.ref for e in rig.events("run-start")] == ["c/b", "c/a"]  # b started in a's place
     assert len(rig.handles) == 1
+
+
+@pytest.mark.parametrize("cpu", [True, False])
+def test_a_start_that_failed_counts_as_a_start_attempted(tmp_path: Path, cpu: bool) -> None:
+    """For a CPU job as for a model job: the tick that tried a start shows no idle reason (D-072 lists it as left)."""
+
+    def start(*_args: object) -> object:
+        raise FileNotFoundError("./job")
+
+    spec = cpu_task(tmp_path) if cpu else task(tmp_path, "t")
+    rig = Rig(tmp_path, [spec], [("c/t", "" if cpu else MODEL)], hosts=SHARE, start=start)
+    rig.state.set_idle_reason(T0, "no-ready-task")
+    rig.tick()
+    assert rig.handles == [] and rig.state.idle_reason() is None
+    assert "could not start" in rig.events("refused")[0].detail
 
 
 def scope_calls(rig: Rig, run_id: str) -> list[str]:

@@ -123,8 +123,9 @@ def _after_squeeze(
     run: Runner,
     poll_s: float,
 ) -> tuple[int | None, bool, Verdict]:
-    """Wait for the squeezed job's end, up to what is left of the contract's time cap, and judge it by whether a memory kill is on record."""
-    limit_s = max(0.0, min(spec.timeout_s, CONTRACT_TIMEOUT_CAP_S) - STOP_AFTER_S)
+    """Wait for the squeezed job's end, up to what is left of the contract's time cap since its start, and judge it by whether a memory kill is on record."""
+    spent_s = (clock() - began).total_seconds()
+    limit_s = max(0.0, min(spec.timeout_s, CONTRACT_TIMEOUT_CAP_S) - spent_s)
     exit_code, timed_out = _wait(handle, limit_s, clock, sleep, run, poll_s)
     if timed_out:
         return None, True, "no-result"
@@ -186,6 +187,10 @@ def _cpu_scenario(
         exit_code, cut, verdict = _cpu_cut(
             name, spec, run_id, began, handle, clock, sleep, run, poll_s
         )
+    except BaseException:
+        # Interrupted: the job may be running, maybe before its scope exists.
+        handle.stop(run, STOP_WAIT_S)
+        raise
     finally:
         kill_scope(run, run_id)
         forget_scope(run, run_id)
