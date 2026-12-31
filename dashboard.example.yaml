@@ -1,0 +1,17 @@
+# The dashboard's settings. Copy to dashboard.yaml (private, gitignored) and edit; every key is optional and the
+# dashboard runs without the file.
+
+# Where the gateway's status page is.
+gateway_url: http://127.0.0.1:11434
+
+# Host names the page may be opened under, besides an IP address or localhost (the DNS-rebinding guard).
+# names: [this-machine.example-tailnet.ts.net]
+
+# The "Outside pastore" band: work on this machine that pastore does not manage. Each group is one or more cgroup
+# paths under the cgroup root (/sys/fs/cgroup); `*` matches within one path part; several matches are summed.
+# Name the service a timer starts, not the timer: a timer itself uses nothing.
+# groups:
+#   - name: watched workload
+#     cgroups: ["system.slice/watched-*.service"]
+#   - name: browser tests
+#     cgroups: ["user.slice/user-1000.slice/user@1000.service/browser-tests.slice"]

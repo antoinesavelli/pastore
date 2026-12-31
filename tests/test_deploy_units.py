@@ -1,6 +1,6 @@
-"""The user unit templates kept in deploy/ (dispatcher, gateway, executor link): the directives a rebuilt host needs.
+"""The user unit templates kept in deploy/ (dispatcher, gateway, executor link, dashboard): the directives a rebuilt host needs.
 
-Depends on: deploy/pastore.service, deploy/pastore-gateway.service, deploy/pastore-executor-link.service.
+Depends on: deploy/pastore.service, deploy/pastore-gateway.service, deploy/pastore-executor-link.service, deploy/pastore-dashboard.service.
 """
 
 import shlex
@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parent.parent
 UNIT = ROOT / "deploy" / "pastore.service"
 GATEWAY_UNIT = ROOT / "deploy" / "pastore-gateway.service"
 LINK_UNIT = ROOT / "deploy" / "pastore-executor-link.service"
+DASHBOARD_UNIT = ROOT / "deploy" / "pastore-dashboard.service"
 
 
 def _directives(unit: Path = UNIT) -> dict[str, str]:
@@ -92,3 +93,23 @@ def test_link_unit_never_gives_up_restarting() -> None:
     assert unit["StartLimitIntervalSec"] == "0"
     assert unit["MemoryMax"] == "64M"
     assert unit["MemorySwapMax"] == "0"
+
+
+def test_dashboard_unit_listens_on_this_machine_only_and_reads_the_private_settings() -> None:
+    """The dashboard binds 127.0.0.1 and nothing wider: another device reaches it only through a forward the owner adds."""
+    argv = shlex.split(_directives(DASHBOARD_UNIT)["ExecStart"])
+    assert argv[:3] == ["%h/pastore/.venv/bin/python", "-m", "pastore.dashboard"]
+    assert argv[argv.index("--host") + 1] == "127.0.0.1"
+    assert argv[argv.index("--port") + 1] == "11437"
+    assert argv[argv.index("--policy") + 1] == "%h/pastore/policy.yaml"
+    assert argv[argv.index("--settings") + 1] == "%h/pastore/dashboard.yaml"
+
+
+def test_dashboard_unit_is_small_and_nothing_else_depends_on_it() -> None:
+    """A dashboard fault stays its own: a 512M cap, restarts that give up, no pager, and no other unit names it."""
+    unit = _directives(DASHBOARD_UNIT)
+    assert (unit["MemoryMax"], unit["MemorySwapMax"]) == ("512M", "0")
+    assert (unit["Restart"], unit["StartLimitBurst"]) == ("on-failure", "5")
+    assert "OnFailure" not in unit and "sudo" not in DASHBOARD_UNIT.read_text()
+    for other in (UNIT, GATEWAY_UNIT, LINK_UNIT):
+        assert "pastore-dashboard" not in other.read_text()
