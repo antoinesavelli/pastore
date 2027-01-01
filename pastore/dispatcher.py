@@ -544,8 +544,7 @@ class Dispatcher(CriticalSections):
         if not units:
             return 0, idle_reason("no-fit")
         # R37: a job whose last run may still be on another host starts nowhere, or it could run twice at once.
-        waiting = [unit for unit, _ in units if self._left_there(now, policy, unit[0])]
-        units = [(unit, needs) for unit, needs in units if unit not in waiting]
+        waiting, units = self._left_waiting(now, policy, units)
         rooms, reason = self._rooms(now, policy, [unit[0] for unit, _ in units])
         if waiting:
             reason = idle_reason("executor-down")
@@ -565,6 +564,36 @@ class Dispatcher(CriticalSections):
                 room.running.append(needs)
         return attempted, reason
 
+    def _left_waiting(
+        self, now: datetime, policy: Policy, units: list[tuple[Unit, Needs]]
+    ) -> tuple[list[Unit], list[tuple[Unit, Needs]]]:
+        """The ready CPU jobs whose last run may still be on another host, and the rest (R37)."""
+        waiting = [unit for unit, _ in units if self._left_there(now, policy, unit[0])]
+        return waiting, [(unit, needs) for unit, needs in units if unit not in waiting]
+
+    def _hosts_out(self, now: datetime) -> set[str]:
+        """The hosts a run ended `executor-down` on in the last HOST_OUT."""
+        return {
+            run.host
+            for run in self.state.executor_runs(now - HOST_OUT)
+            if run.ended_at is not None and idle_reason("executor-down") in run.detail.split()
+        }
+
+    def _workstation_memory(self) -> int:
+        """The workstation's available memory in bytes, 0 when it cannot be read (so nothing fits)."""
+        try:
+            return mem_available_bytes(self.deps.host)
+        except (CheckError, OSError):
+            return 0
+
+    def _running_needs(self, host: str) -> list[Needs]:
+        """The needs of the CPU jobs now running on the host."""
+        return [
+            a.spec.needs
+            for a in self.active.values()
+            if a.spec.needs is not None and a.host == host
+        ]
+
     def _rooms(
         self, now: datetime, policy: Policy, specs: list[TaskSpec]
     ) -> tuple[list[Room], str]:
@@ -572,18 +601,11 @@ class Dispatcher(CriticalSections):
         # Another host is asked (one ssh call, R37) only when a ready job could go there and the watch does not
         # hold it; it is left out when it cannot be asked, still holds a run pastore no longer has, or a run there
         # ended `executor-down` in the last HOST_OUT.
-        down = {
-            run.host
-            for run in self.state.executor_runs(now - HOST_OUT)
-            if run.ended_at is not None and idle_reason("executor-down") in run.detail.split()
-        }
+        down = self._hosts_out(now)
         rooms, reason = [], idle_reason("no-fit")
         for host in job_hosts(policy.hosts):
             if host.name == WORKSTATION:
-                try:
-                    available, floor = mem_available_bytes(self.deps.host), MIN_AVAILABLE_BYTES
-                except (CheckError, OSError):
-                    available, floor = 0, MIN_AVAILABLE_BYTES
+                available, floor = self._workstation_memory(), MIN_AVAILABLE_BYTES
             elif self._held or not any(_may_send(spec, host) for spec in specs):
                 continue
             else:
@@ -592,12 +614,7 @@ class Dispatcher(CriticalSections):
                     reason = idle_reason("executor-down")
                     continue
                 available, floor = there, remote.MIN_AVAILABLE_BYTES
-            running = [
-                a.spec.needs
-                for a in self.active.values()
-                if a.spec.needs is not None and a.host == host.name
-            ]
-            rooms.append(Room(host, running, available, floor))
+            rooms.append(Room(host, self._running_needs(host.name), available, floor))
         return rooms, reason
 
     def _room_for(

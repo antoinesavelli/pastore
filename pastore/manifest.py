@@ -226,6 +226,22 @@ def _guard[T](errors: list[str], tid: str, fn: Callable[[], T], default: T) -> T
         return default
 
 
+def _key_errors(raw: dict[str, object], tid: str) -> list[str]:
+    """The problems of a task entry's keys and of its kind and resumable, before any other value is parsed."""
+    errors = [f"{tid}: unknown key {k!r}" for k in raw if k not in TASK_KEYS]
+    kind = raw.get("kind")
+    if not isinstance(kind, str) or not kind:
+        errors.append(f"{tid}: kind must be a non-empty string")
+    if raw.get("resumable") is not True:
+        errors.append(f"{tid}: resumable must be literally true")
+    cpu = "needs" in raw
+    if cpu and MODEL_KEYS & raw.keys():
+        errors.append(f"{tid}: a task with needs may not set {sorted(MODEL_KEYS & raw.keys())}")
+    if "hosts" in raw and not cpu:  # R37: a model job's host is where its model fits (R25)
+        errors.append(f"{tid}: hosts is for a task with needs only")
+    return errors
+
+
 def _parse_task(
     raw: dict[str, object], tid: str, consumer: str, root: Path, which: Which, errors: list[str]
 ) -> TaskSpec:
@@ -234,17 +250,9 @@ def _parse_task(
     def guard[T](fn: Callable[[], T], default: T) -> T:
         return _guard(errors, tid, fn, default)
 
-    errors += [f"{tid}: unknown key {k!r}" for k in raw if k not in TASK_KEYS]
     kind = raw.get("kind")
-    if not isinstance(kind, str) or not kind:
-        errors.append(f"{tid}: kind must be a non-empty string")
-    if raw.get("resumable") is not True:
-        errors.append(f"{tid}: resumable must be literally true")
     cpu = "needs" in raw  # R36: a CPU job has no model, so none of the model keys
-    if cpu and MODEL_KEYS & raw.keys():
-        errors.append(f"{tid}: a task with needs may not set {sorted(MODEL_KEYS & raw.keys())}")
-    if "hosts" in raw and not cpu:  # R37: a model job's host is where its model fits (R25)
-        errors.append(f"{tid}: hosts is for a task with needs only")
+    errors += _key_errors(raw, tid)
     ollama_env = "" if cpu else guard(lambda: _ollama_env(raw.get("ollama_env")), "")
     model_env = "" if cpu else guard(lambda: _model_env(raw.get("model_env"), ollama_env), "")
     cwd = guard(lambda: _cwd(raw.get("cwd"), root), root)
