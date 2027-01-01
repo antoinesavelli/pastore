@@ -9,3 +9,5 @@ __pycache__/
 .env
 # The real policy is private: copy policy.example.yaml to policy.yaml and fill in your own hosts and jobs.
 /policy.yaml
+# So are the dashboard's settings: copy dashboard.example.yaml to dashboard.yaml.
+/dashboard.yaml

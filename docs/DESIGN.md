@@ -4,7 +4,7 @@ Status: **v5 is built and live since 2026-10-31.** This file is the single desig
 documents and keeps their numbering: refinements R1 to R37, acceptance checks 1 to 17, kill lines 1 to 4 and the D-
 references in `docs/DECISIONS.md` (D-053). R1 to R19 were approved on 2026-10-24 (D-016, D-017), R20 to R33 on
 2026-10-25 (D-033), R34 and R35 came with D-042, and D-050 and D-052 (Phase 6b) amended R23, R25, R29, R31, R32 and R34,
-D-054 amended R6, R15 and R35, D-061 to D-066 amended R23 and R32, D-067 amended R12 and R14, D-068 amended R14, R16, R17, R18 and R34, and D-072 added R36 and amended R6, R14 and R29, and D-073 to D-075 added R37 and amended R6, R12, R27, R35 and R36 (merged 2026-12-31; the second host is not set up yet). A new refinement needs
+D-054 amended R6, R15 and R35, D-061 to D-066 amended R23 and R32, D-067 amended R12 and R14, D-068 amended R14, R16, R17, R18 and R34, and D-072 added R36 and amended R6, R14 and R29, and D-073 to D-075 added R37 and amended R6, R12, R27, R35 and R36 (merged 2026-12-31; the second host is not set up yet); D-076 added section 8 (the dashboard: R38 to R44, checks 18 to 23, kill lines 5 and 6) and reversed item 7 of section 5; D-077 and D-078 added R45 to R47, checks 24 to 28 and kill line 7; D-079 amended R43; D-080 withdrew R45, checks 24, 25 and 28 and kill line 7. A new refinement needs
 its own decision row.
 
 v4's §1 is section 1, its R1-R19 are in section 3, its module split is section 7; sections 2-6 keep v5's numbering.
@@ -289,8 +289,8 @@ second, D-050 (9)):
 
 1. Auto-listing from pruvera. 2. Anything on the executor besides Ollama and the CPU jobs of R37 (D-073). 3. A tripwire that measures a
 disturbance on the second host (check 12 only records); the stop of R37 acts on the signals of R35 alone (D-075). 4. Cancelling a request in progress. 5. More than two machines,
-cloud or paid models. 6. Changing other repos' code from pastore (consumers change in their own repos). 7. A web
-dashboard. 8. Publishing the repository, which is the owner's separate step (D-053).
+cloud or paid models. 6. Changing other repos' code from pastore (consumers change in their own repos). 7. (A web
+dashboard: reversed by D-076, section 8.) 8. Publishing the repository, which is the owner's separate step (D-053).
 
 ## 6. Kill lines (owner-approved)
 
@@ -333,4 +333,59 @@ One row per module under `pastore/`; the unit texts and measurement scripts are 
 | `dispatcher.py` | The loop: ordering, placement, attempts, crash accounting, events, `serve()` (R12, R16, R18); the sweep of other hosts, the job held while its last run may still be there, the stop and hold on trouble (R37) |
 | `gateway/attribution.py` | Peer address or `/proc` client to a source level (R21, R22) |
 | `gateway/queue.py` | Per-host slots, level then FIFO, starvation (R23, R32) |
+| `dashboard/shapes.py` | The dashboard's shared types: a source's reading, the snapshot's inputs, the settings, the fixed words (R39) |
+| `dashboard/snapshot.py` | The pure function from the inputs to the version-1 snapshot (R39 to R41) |
+| `dashboard/readers.py` | The live inputs: `state.db` read-only, the gateway's status page, each host's models, `/proc`, cgroup files, `nvidia-smi` (R38, R41, R42) |
+| `dashboard/settings.py` | The private `dashboard.yaml`, parsed and checked: every problem named at once (R38, R47) |
+| `dashboard/usage.py` | The arithmetic of real use: CPUs busy between two readings, graphics memory from `nvidia-smi`'s lines (R41) |
+| `dashboard/sessions.py` | The cgroups that hold a coding session, by the gateway's own attribution (R46) |
+| `dashboard/rules.py` | The pure function from a snapshot to its warnings, and a warning's log line (R47) |
+| `dashboard/server.py`, `dashboard/page.py`, `dashboard/__main__.py` | The aiohttp app and its limits, the page, `python -m pastore.dashboard` and its sample-data preview (R43, R44) |
 | `gateway/server.py`, `gateway/__main__.py` | The aiohttp proxy, the `Host` check, the body room, route refusal, the idle and client stall limits, `/pastore/status`, policy copy, `python -m pastore.gateway` (R20, R23, R24, R32) |
+
+## 8. The dashboard (D-076 to D-080)
+
+Status: **the read-only page is built, with the coding sessions' line and the warnings; it is not part of a default
+install.** R38 to R47 come from the owner's answers (2026-12-31). Checks 18 to 28 and kill lines
+5 and 6 are proposed: the owner approves them before the page is installed. The second host's whole-machine use is not
+read (R45, withdrawn by D-080). Not built: warnings sent to a phone, and every control (moving or reordering a job or a
+call). Each of those needs its own decision row.
+
+The page is laid out by function: a band for GPU model work, a band for CPU and memory jobs, a band for work on the
+machine that pastore does not manage. In each band the hosts sit side by side.
+
+| # | Refinement | Why |
+|---|---|---|
+| R38 | **The dashboard is separate and read-only.** It is its own process and unit (`pastore-dashboard.service`, `python -m pastore.dashboard`). It opens `state.db` read-only and never creates it, never takes the dispatcher lock, never writes `policy.yaml` or the gateway's policy copy, never sends a model request, and has no route that changes anything. The gateway and the dispatcher never load it and run the same without it. | A page fault must not stop a model call or a job, and a page that cannot write cannot do harm. |
+| R39 | **One snapshot.** One pure function builds one JSON document (`"v": 1`, to which the warnings of R47 are added) from: the policy's hosts and listed pairs, the `jobs` and `runs` rows, the gateway's `/pastore/status`, each host's loaded models, and usage readings. The page draws only what is in it. Every source carries its state: `current`, `stale` (last read more than 30 s ago, shown with its time) or `unread` (with a reason). The dispatcher is shown as not running when its last heartbeat is more than 60 s before the read, the limit of `pastore status`, since its `running` rows outlive it. | One place decides what is shown; a silent source is never shown as current. |
+| R40 | **The ask.** A model's ask on a host is shown twice: the estimate before loading (R25's formula alone) and the need as the dispatcher counts it (R25: the loaded size when known, else that estimate); unknown is shown as unknown. The counted need can still differ from the dispatcher's own in four cases: each process remembers loaded sizes only from what it has itself seen; a model whose KV shape is unknown is unknown here while placement falls back to its base need; a running job whose pair has left the policy has no ask here; and a CPU job's ask is read from today's manifest, not the limits it started with. A CPU job's ask is its `needs`. Work outside pastore has no ask. An ask is set beside that same job's or model's own reading, never beside a shared total, and a sum with an unknown part is unknown. | A wrong estimate is only visible against the thing it estimated. |
+| R41 | **Real use.** A host's model memory: `size_vram` per loaded model from `/api/ps`, asked at most once per 15 s per host, with `/api/tags` in the same round, `/api/version` first on the second host, and one `/api/show` per model and size. A running job on the workstation: `memory.current` and `cpu.stat` of its own `pastore-<run_id>.scope`. The workstation as a whole: `/proc/meminfo`, `/proc/stat`, `nvidia-smi --query-gpu`. Groups outside pastore: the cgroups named in `dashboard.yaml`. CPU use is the change between two readings at most 60 s apart, so a first reading, or the first after a pause, has none and says so. The second host's CPU and memory are read by R45, and `not measured` without it. Readings are taken only when a browser asks, at most once per 5 s. | Every `/api/ps` is a line in that host's log; a page nobody looks at should cost nothing. |
+| R42 | **Names and numbers only.** The snapshot holds task refs, model names, host names, unit and group names, statuses, times and numbers. Never a command line, an environment variable, a file's contents or a path under a home folder. A reason is a short fixed phrase. | The page is reachable from other devices; nothing on it may be a secret. |
+| R43 | **A safe page.** `GET` only: any other method is refused (405). A foreign `Host` name is refused (403), as on the gateway (D-063). Every response the app makes carries `Content-Security-Policy: default-src 'self'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`. The script, the styles and the four typefaces are served from the dashboard's own routes, a typeface only by its exact file name (D-079); the HTML holds no inline script, style or event handler; the script writes every name as text, never as HTML. Nothing is loaded from another origin. | A task ref or model name is text someone else wrote. |
+| R44 | **Its own address.** It listens on `127.0.0.1` only. A forward the owner adds (a private network) may open it to the owner's other devices, on a port that no other page on the machine shares. | A fault in this page must not reach another page's controls from the same web origin. |
+| R45 | **The second host's use: withdrawn (D-080).** The dashboard builds no ssh command and makes no connection to the second host. That host's whole-machine CPU, memory and graphics memory read `not measured`; its models (R41), its jobs and their asks are shown as before, through the link and the job database. A later change may add one read-only word to the job program of R37, so that the figures come through pastore's own restricted key. | pastore builds exactly one ssh command, tied on the second host to one program (D-074); a second command with the owner's everyday key would undo that. |
+| R46 | **The coding sessions' line.** When the policy's `sources:` have a `coding` rule, the band outside pastore has one more line, `Claude coding sessions`: the summed CPU and memory of every cgroup on the workstation that holds a process whose first matching source rule is of the `coding` level, by the gateway's own attribution (R21, R22). A job's own scope is therefore never in it. Any other command that rule names counts too, and so does whatever else runs in the same cgroup, such as the terminal tab's shell. What a cgroup used before a session came to it is not counted. A group of `dashboard.yaml` can overlap this line; no total is made of them. | The owner wants to see what the sessions take beside the jobs. One test of what a session is, so the two cannot disagree. |
+| R47 | **Warnings.** One pure function turns a snapshot, the limits and the warnings already active into the current warnings, the new ones marked. It warns of: a source that is `stale` or `unread`, an outside group and the coding sessions' line included; the second host, once, instead of its sources, when none of them that something reads is current; the dispatcher not running; a CPU job's own CPU or memory use, or a loaded model's, more than `over_ask_percent` (10) above its ask; a job ready for longer than `waiting_minutes` (360). A model is held against the smaller of its two asks (R40), which for a loaded model is in practice the estimate, since the counted need is then its loaded size. Unknown is never over, a limit is judged only by a figure read just now (an old one gives its source's own warning instead, never a figure worded as current), a use is never held against another's ask or a shared total, and a source that nothing reads is not a warning. Both limits are set in `dashboard.yaml` (`limits`). The page shows the warnings in a strip at its top; each is written to the dashboard's log once, when it begins, and again only if it ended in between. The page's process remembers the active ones, so a restart logs them again. A warning holds names and numbers only (R42). Nothing is sent anywhere. | The page has to say what is wrong, not only show figures. |
+
+Proposed acceptance checks:
+
+| # | Check | How |
+|---|---|---|
+| 18 | The page matches pastore (R39) | Test against a fixture and a fake gateway; live: the snapshot's slots, in-flight and waiting counts and job states equal `pastore status` and `/pastore/status` read within the same 5 s |
+| 19 | The dashboard cannot hurt the front door or the dispatcher (R38) | Live, two trials, each during a model call: end the dashboard process; suspend a running one, then resume it. The call ends normally, neither service restarts or fails, and no event names the dashboard |
+| 20 | It changes nothing (R38, R43) | Test, on a copy of the database in a temporary state folder: every route refuses POST, PUT, PATCH and DELETE; the database's bytes and modification time are the same after 100 collections; no file is created there except SQLite's own `state.db-wal` and `state.db-shm` |
+| 21 | Reach (R44) | Live: it opens on this machine and through the owner's forward; a request to the machine's LAN address on its port is refused |
+| 22 | The page is safe and can run (R43) | Test: a task ref and a model name holding `<script>` and quotes arrive as text; the HTML has no inline script, style or event handler; every resource it names is a served route; a typeface is served by its exact name and nothing else in its folder is |
+| 23 | Stale is shown (R39) | Test with an injected clock: a source silent for 31 s is `stale` with its last time; the others stay `current` |
+| 24 | Withdrawn with R45 (D-080). Was: the second host's bars are real | Test with a fake connection: the bars fill, a cut link shows `stale` and then recovers. Live, on the owner's word: its CPU, memory and card figures match `top`, `free` and `nvidia-smi` read on it at the same moment |
+| 25 | Withdrawn with R45 (D-080). Was: a page nobody looks at costs the second host nothing | Test with a fake clock: nothing starts before the first request, and the connection ends 120 s after the last. Live: 3 minutes after the page is closed no reader process is left on either machine |
+| 26 | The sessions' line is the gateway's own test (R46) | Test over a pretend `/proc` with the tracked policy's rules. Live: with one session open the line shows it, and with none it says that nothing matches |
+| 27 | A warning is shown and logged once (R47) | Test: a forced warning is in every snapshot while it lasts and in the log once; it is new again only after it ended |
+| 28 | Withdrawn with R45 (D-080). Was: the read does not disturb the second host's own workload | Live: check 12's sampling with the page open and then closed; the two do not differ by more than the samples of one of them do |
+
+Proposed kill lines:
+
+5. **The dashboard slows or breaks the front door or the dispatcher once:** its service is switched off until fixed.
+6. **It is not used.** Two weeks after it is installed the page was opened less than twice a week (its log has one
+   `GET /` line per open): no control is built on it.
+7. Withdrawn with R45 (D-080): the dashboard makes no connection to the second host.

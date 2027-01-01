@@ -30,9 +30,13 @@ each unit checked by a separate fresh reviewer against the tests and checks; the
 | 8 Soak and close | Remaining |
 | 9 CPU jobs on the workstation (R36, D-072) | Built and audited on a branch; the audit's findings fixed or listed as left in D-072; merged 2026-12-30; the dispatcher and the gateway run it since their restart of 2026-12-31. Check 16 run live that day: the share set to 4 CPUs and 8 GiB, a first CPU job (a project's test suite, 2 CPUs and 2 GiB) passed its contract test, was listed and ran once to `done`; its scope showed `CPUQuota` 200%, `MemoryMax` 2 GiB and no swap, read back from systemd and the cgroup files, its process had neither session variable and an empty `CUDA_VISIBLE_DEVICES`, and no `pastore-*` scope or failed unit was left. That a GPU fault does not hold a CPU job is shown by test only: there was none during the run |
 | 10 CPU jobs on the executor first (R37, D-073 to D-075) | Built on a branch on 2026-12-31, with tests against a scripted ssh and systemd; the findings of two audits are fixed or listed as left in D-073 to D-075; merged 2026-12-31. Not set up on the second host: no key, program or slice is installed there, and no host has a share. Check 17 has not been run. The owner's install steps are in `deploy/SECOND_HOST_JOBS.md` |
+| 11 The dashboard, read-only page (design section 8, D-076) | Built on a branch, on sample data and fakes; merged 2026-12-31. Not installed: no unit, settings file or forward is set up, and it has not run on live data. Checks 18 to 23 and kill lines 5 and 6 wait for the owner. Not built: any control |
+| 12 The dashboard: the coding sessions' line, warnings on the page (R46, R47, D-078); the look of the owner's site (D-079) | Built, against fakes; merged 2026-12-31 with row 11, not installed. The second host's whole-machine use is not read (R45 withdrawn, D-080). Checks 26 and 27 wait for the owner. Not built: warnings sent to a phone |
 
 ## Open items
 
+- **The second host's whole-machine use on the dashboard (D-080):** not read. To add: one read-only word in the job
+  program of R37, so the figures come through pastore's restricted key.
 - The live interruption drill (check 14) and the soak run in Phase 8.
 - The foreign-workload watch windows and limits have no baseline and are the owner's to revisit (check 15).
 - `dispatcher.py` has a weak maintainability index in the owner's scorecard.

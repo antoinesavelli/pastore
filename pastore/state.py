@@ -362,6 +362,15 @@ class State:
         )
         return [RunRow(*row) for row in rows]
 
+    def ended_runs(self, limit: int) -> list[RunRow]:
+        """The runs that have ended, latest end first, at most `limit`."""
+        rows = self._conn.execute(
+            "SELECT * FROM runs WHERE ended_at IS NOT NULL "
+            "ORDER BY ended_at DESC, run_id DESC LIMIT ?",
+            (limit,),
+        )
+        return [RunRow(*row) for row in rows]
+
     def has_event(self, kind: str, detail: str) -> bool:
         """Whether an event of this kind has exactly this detail, or this detail followed by a space and more."""
         row = self._one(

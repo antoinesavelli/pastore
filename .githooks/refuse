@@ -6,3 +6,5 @@ dispatcher.lock
 */dispatcher.lock
 # The real policy is private; policy.example.yaml is the tracked placeholder.
 policy.yaml
+# So are the dashboard's settings (host names, group names); dashboard.example.yaml is the tracked placeholder.
+dashboard.yaml
