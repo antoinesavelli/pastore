@@ -1,4 +1,4 @@
-"""Parses the private `dashboard.yaml`: the front door's address, the page's own names, the outside groups, the second machine's ssh alias and the warning limits.
+"""Parses the private `dashboard.yaml`: the front door's address, the page's own names, the outside groups and the warning limits.
 
 Depends on: pastore.dashboard.shapes, pastore.policy (URL, gateway_name_ok), pastore.policy_fields, PyYAML and stdlib; reads the one file it is given.
 """
