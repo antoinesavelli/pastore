@@ -514,6 +514,7 @@ def test_a_status_page_of_another_shape_is_unread(world: World, answer: object) 
         (TimeoutError("http://secret"), "timed out"),
         (http_error(403), "answered HTTP 403"),
         (ValueError("token=abc"), "unexpected content"),
+        (OSError(113, "no route to 192.0.2.1"), "could not be read"),
         (RuntimeError("/home/x"), "RuntimeError"),
     ],
 )
@@ -677,7 +678,7 @@ def test_a_host_lost_while_its_shapes_are_asked_is_not_waited_for_per_model(worl
 def test_an_unreachable_executor_is_unread_and_only_probed(world: World) -> None:
     world.answers[EX_URL + "/api/version"] = ConnectionRefusedError()
     inputs = world.collector().collect(NOW)
-    assert inputs.models[EX] == Reading(reason="executor-down")
+    assert inputs.models[EX] == Reading(reason="does not answer")
     assert world.asked_at(EX_URL) == 1
     assert inputs.models[WORKSTATION].value is not None
 

@@ -722,9 +722,8 @@ STYLE = """@font-face {
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 body {
-  margin: 0 auto;
+  margin: 0;
   padding: 0 2.5rem 3.5rem;
-  max-width: 100rem;
   background: var(--bg);
   color: var(--text);
   font: 0.9375rem/1.5 "Libre Franklin", "Franklin Gothic Book", Arial, sans-serif;
@@ -751,8 +750,7 @@ h1 em, .sample { font-family: var(--serif); font-style: italic; font-weight: 400
 #asof { margin: 0 0 0 auto; font-size: 0.8125rem; color: var(--muted); }
 #summary { margin-top: 1.5rem; padding: 0.625rem 0; border-top: 2px solid var(--text); border-bottom: 1px solid var(--line); }
 .stats { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.375rem 2.5rem; margin-bottom: 0.375rem; }
-.line { margin: 0.125rem 0; overflow-wrap: anywhere; }
-.line .label { display: inline-block; min-width: 13.5rem; margin-right: 0.75rem; }
+.line { display: grid; grid-template-columns: 13.5rem minmax(0, 1fr); gap: 0 0.75rem; align-items: baseline; margin: 0.125rem 0; overflow-wrap: anywhere; }
 .stat { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 0 0.5rem; }
 .stat b { font: 400 1.75rem/1.1 var(--serif); font-variant-numeric: tabular-nums; }
 #scheduler, #key { margin: 0.625rem 0 0; font-size: 0.8125rem; color: var(--muted); }
@@ -780,7 +778,7 @@ h4 { margin: 1.25rem 0 0.125rem; }
 @media (max-width: 40rem) {
   body { padding: 0 1.125rem 2.5rem; }
   header { padding: 0.875rem 0; }
-  .line .label { display: block; }
+  .line { grid-template-columns: 1fr; }
   #asof { margin-left: 0; }
   .meter { grid-template-columns: 1fr auto; gap: 0.125rem 0.75rem; }
   .meter .bar { grid-column: 1 / -1; grid-row: 2; }

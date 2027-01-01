@@ -94,6 +94,7 @@ REASONS: tuple[tuple[type[Exception], str], ...] = (
     (ConnectionRefusedError, "connection refused"),
     (FileNotFoundError, "not found"),
     (PermissionError, "permission denied"),
+    (OSError, "could not be read"),  # after its subclasses above
     (ValueError, "unexpected content"),
 )
 
@@ -341,9 +342,8 @@ class Collector:
         """One round of requests to a host: what is loaded, and each listed or loaded model's need as the dispatcher counts it."""
         get = self._seams.http_json
         if host.name != WORKSTATION:
-            down = executor_reason(host, get)
-            if down is not None:
-                raise Unread(down)
+            if executor_reason(host, get) is not None:
+                raise Unread("does not answer")
         sizes = model_sizes(host, get)
         resident, loaded, at_context = ps_sizes(host, get)
         wanted = sorted(listed | resident.keys())

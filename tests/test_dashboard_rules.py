@@ -85,7 +85,7 @@ def test_a_silent_and_an_unread_source_are_named() -> None:
 
 
 def test_a_second_machine_of_which_nothing_is_current_is_one_warning() -> None:
-    down = Reading[HostModels](reason="executor-down")
+    down = Reading[HostModels](reason="does not answer")
     good = fine()
     assert found(models={WS: good.models[WS], EX: down}) == [Alert("host-unreachable", host=EX)]
     old = {WS: good.usage[WS], EX: Reading(HostUsage(1.0, 4, 1, 2), ago(40))}
@@ -97,7 +97,7 @@ def test_a_second_machine_of_which_nothing_is_current_is_one_warning() -> None:
 
 def test_a_second_machine_whose_use_nothing_reads_is_not_called_unreachable() -> None:
     """Its model server alone is down: that source is named."""
-    down = Reading[HostModels](reason="executor-down")
+    down = Reading[HostModels](reason="does not answer")
     good = fine()
     given = {WS: good.models[WS], EX: down}
     assert found(models=given, usage={WS: good.usage[WS]}) == [Alert("host-unreachable", host=EX)]
