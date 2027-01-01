@@ -8,9 +8,10 @@ no change to the model server on that host.
 
 What the key is worth, said plainly: it runs whatever job pastore sends, as `<user>`, so holding it is
 the same as a login of that user without a terminal and without forwarding. The slice bounds the CPU and
-the memory the jobs use together, and each run has its time limit; nothing bounds what a job may read or
-write among that user's files, on that host or over that user's own network access. There is no list of
-allowed programs and no second account, by the owner's decision of 2026-12-31 (D-074). Send there only the jobs of consumers you would run by hand as that user.
+the memory the jobs use together, and each run has its time limit; nothing bounds how much disk a job
+fills, or what it may read or write among that user's files, on that host or over that user's own network
+access. There is no list of allowed programs and no second account, by the owner's decision of 2026-12-31
+(D-074). Send there only the jobs of consumers you would run by hand as that user.
 
 Nothing here is run by the repo or by an agent. Every step is the owner's, in this order. `<user>` is the
 account on the second host that runs the jobs, `<address>` is that host's address as the workstation
@@ -23,6 +24,7 @@ loginctl show-user "$USER" -p Linger                # must say Linger=yes
 cat "/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers"
                                                     # must list both cpu and memory
 python3 --version                                   # 3.12 or newer
+systemctl --version | head -1                       # systemd 254 or newer
 ls -l ~/.local/bin/uv                               # needed only for a consumer that has a uv.lock
 ```
 
@@ -50,9 +52,14 @@ Host second-host-jobs
     IdentitiesOnly yes
 ```
 
+If the workstation knows that host's key under another name or an older address, add
+`HostKeyAlias <that name>` to the block: pastore accepts no host key it does not know.
+
 ## 2. Second host: the program and the slice
 
-Copy two files from this repo's `deploy/` folder to the second host by your usual means, then, there:
+The slice holds the limits of all jobs there together: 2 CPUs (`CPUQuota=200%`) and 8 GiB (`MemoryMax=8G`).
+For another share, edit the two lines first, and give the same numbers in step 5: pastore does not compare
+the two. Copy two files from this repo's `deploy/` folder to the second host by your usual means, then, there:
 
 ```sh
 install -D -m 0755 pastore_job_host.py ~/.local/lib/pastore/pastore_job_host.py
@@ -60,14 +67,14 @@ install -D -m 0644 pastorejobs.slice ~/.config/systemd/user/pastorejobs.slice
 systemctl --user daemon-reload
 ```
 
-Edit `CPUQuota=` and `MemoryMax=` in the slice first if the share is not 4 CPUs and 8 GiB. The job
-runner checks the slice at every start and refuses (exit 70) unless the user's systemd has loaded it from
-this file with a memory limit in bytes: systemd would otherwise make up a slice of that name with no limit
-at all. Check it once by hand:
+After any later edit, run the `daemon-reload` again: until then the old limits hold. The job runner checks the
+slice at every start and refuses (exit 70) unless the user's systemd has loaded it from this file with a CPU
+limit and a memory limit: systemd would otherwise make up a slice of that name with no limit at all. Check it
+once by hand:
 
 ```sh
-systemctl --user show pastorejobs.slice -p LoadState -p FragmentPath -p MemoryMax
-# LoadState=loaded, FragmentPath=<the file above>, MemoryMax=<a number of bytes>, not "infinity"
+systemctl --user show pastorejobs.slice -p LoadState -p FragmentPath -p MemoryMax -p CPUQuotaPerSecUSec
+# LoadState=loaded, FragmentPath=<the file above>, MemoryMax=8589934592, CPUQuotaPerSecUSec=2s (neither "infinity")
 ```
 
 ## 3. Second host: tie the key to the program
@@ -118,7 +125,7 @@ Add the three fields to the second host's entry under `hosts:` (all three or non
 the slice:
 
 ```yaml
-  executor: {url: "...", ..., job_cpus: 4, job_mem_gib: 8, job_ssh: "second-host-jobs"}
+  executor: {url: "...", ..., job_cpus: 2, job_mem_gib: 8, job_ssh: "second-host-jobs"}
 ```
 
 The dispatcher reads the policy on its next tick; no restart. From then on a ready CPU job whose task does
