@@ -19,6 +19,7 @@ from subprocess import CompletedProcess
 
 import pytest
 
+from pastore.carrier import END_FILE, JOB_FILE
 from pastore.checks import MODULE_VERSION_FILE, Host
 from pastore.dispatcher import TICK_S, Deps, Dispatcher, _guarded_tick, _nap, serve
 from pastore.fake_ollama import FakeOllama
@@ -75,6 +76,7 @@ class HostSpec:
     context: int
     job_cpus: int = 0
     job_mem_gib: int = 0
+    job_ssh: str = ""
 
 
 WORKSTATION_ONLY = {WORKSTATION: HostSpec(WS_URL, 24, 3, 3, 32768)}
@@ -131,6 +133,20 @@ class FakeHandle:
     def stop(self, run: object, wait_s: float = 30.0) -> int:
         self.stopped = True
         return -15
+
+
+class CarrierHandle(FakeHandle):
+    """The carrier of a CPU job on another host (R37): stopped, it leaves `word` in the run folder as a carrier does (`stopped` when the stop got through; "" leaves none, as a carrier killed first)."""
+
+    def __init__(self, codes: list[int | None], root: Path, word: str) -> None:
+        super().__init__(codes)
+        self.root = root
+        self.word = word
+
+    def stop(self, run: object, wait_s: float = 30.0) -> int:
+        if self.word:
+            (self.root / END_FILE).write_text(self.word)
+        return super().stop(run, wait_s)
 
 
 def task(root: Path, task_id: str, **kw: object) -> TaskSpec:
@@ -214,6 +230,8 @@ class Rig:
         self.handles: list[FakeHandle] = []
         self.start_models: list[str] = []
         self.start_urls: list[str] = []
+        self.sent: list[tuple[str, str, str]] = []
+        self.stop_word = "stopped"
         self.next_codes: list[int | None] = [0]
         self.reader_rc: dict[str, int] = {}
         self.run_in_calls: list[list[str]] = []
@@ -225,6 +243,7 @@ class Rig:
             "host": host(),
             "run_in": self.run_in,
             "start": self.start,
+            "start_away": self.start_away,
             "base_env": {"PATH": "/usr/bin", "SECRET_TOKEN": "x"},
             "ollama_url": "http://127.0.0.1:11434",
             "http_json": self.net,
@@ -232,6 +251,10 @@ class Rig:
         base.update(deps)
         self.deps = Deps(**base)  # type: ignore[arg-type]
         self.d = Dispatcher(self.deps, self.state, PolicyCache(self.policy, lambda _m: None))
+        if watch:
+            # As left by a dispatcher that has run with no trouble: with nothing kept, a first read of the watch
+            # holds the other hosts for 15 min (R37), which tests/test_executor_jobs.py pins by itself.
+            self.state.set_workload_trouble(None, ())
         for s in specs:
             self.state.record_contract_pass(s.ref, s.fingerprint, T0)
 
@@ -249,6 +272,7 @@ class Rig:
             f'  {name}: {{url: "{h.url}", vram_gib: {h.vram_gib}, max_models: {h.max_models},'
             f" parallel: {h.parallel}, context: {h.context}"
             + (f", job_cpus: {h.job_cpus}, job_mem_gib: {h.job_mem_gib}" if h.job_cpus else "")
+            + (f', job_ssh: "{h.job_ssh}"' if h.job_ssh else "")
             + "}\n"
             for name, h in self.hosts.items()
         )
@@ -278,6 +302,22 @@ class Rig:
         self.start_models.append(model)
         self.start_urls.append(url)
         handle = FakeHandle(list(self.next_codes))
+        self.handles.append(handle)
+        return handle
+
+    def start_away(
+        self,
+        spec: TaskSpec,
+        run_dir: RunDir,
+        run_id: str,
+        alias: str,
+        commit: str,
+        env: Mapping[str, str],
+    ) -> FakeHandle:
+        """R37: the carrier of a CPU job sent to another host; `sent` keeps the task, the ssh alias and the commit, and the run's folder gets its job file, as `start_carrier` writes it."""
+        self.sent.append((spec.ref, alias, commit))
+        (run_dir.root / JOB_FILE).write_text(json.dumps({"job": {"timeout_s": spec.timeout_s}}))
+        handle = CarrierHandle(list(self.next_codes), run_dir.root, self.stop_word)
         self.handles.append(handle)
         return handle
 

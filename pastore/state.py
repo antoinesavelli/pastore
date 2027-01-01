@@ -7,7 +7,7 @@ import fcntl
 import json
 import os
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import astuple, dataclass
 from datetime import UTC, datetime
@@ -387,6 +387,31 @@ class State:
     def workload_watch(self) -> str | None:
         """The R35 watch status the dispatcher last stored, if any."""
         return self._meta("workload_watch")
+
+    def set_workload_trouble(self, at: datetime | None, bad: Collection[str]) -> None:
+        """Store what the watch keeps between reads (R37): the last moment of trouble, if any, and the signals left bad."""
+        value = {"at": None if at is None else _iso(at), "bad": sorted(bad)}
+        with self.transaction():
+            self._set_meta("workload_trouble", json.dumps(value))
+
+    def workload_trouble(self) -> tuple[datetime | None, frozenset[str]] | None:
+        """The last moment of trouble and the signals left bad, as last stored; None when nothing is stored, or what is stored is not that, which the dispatcher takes as a trouble it cannot rule out."""
+        try:
+            value = json.loads(self._meta("workload_trouble") or "null")
+            at = None if value["at"] is None else datetime.fromisoformat(value["at"])
+            names = value["bad"]
+            bad = frozenset(names)
+        except (ValueError, TypeError, KeyError):
+            return None
+        whole = isinstance(names, list) and all(isinstance(name, str) for name in names)
+        if (at is not None and at.tzinfo is None) or not whole:
+            return None
+        return at, bad
+
+    def clear_workload_trouble(self) -> None:
+        """Forget what the watch kept: there is no watch."""
+        with self.transaction():
+            self._conn.execute("DELETE FROM meta WHERE key='workload_trouble'")
 
     def _workload_acked_id(self) -> int:
         raw = self._meta("workload_acked_id")

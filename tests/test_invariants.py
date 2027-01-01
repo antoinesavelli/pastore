@@ -1,4 +1,4 @@
-"""Repo-wide invariant scans over pastore's own source: never sudo, never ssh, and no real clock outside the CLI.
+"""Repo-wide invariant scans over pastore's own source: never sudo, no command of the ssh family but the one `remote.ssh_argv` builds and no other module naming that function, and no real clock outside the CLI.
 
 Depends on: the source files under pastore/ (scanned as AST), plus pastore.spec.idle_reason.
 """
@@ -21,7 +21,14 @@ CLOCK_CALLS = {
     ("date", "today"),
 }
 CLOCK_ALLOWED = {"cli.py"}
-SSH_COMMAND = re.compile(r"^(\S*/)?ssh(\s|$)")
+# A program of the ssh family where a command starts: first in a string or on a line of it, after a shell separator,
+# or after `exec` or `env` (with its options and assignments); bare or path-qualified.
+SSH_COMMAND = re.compile(
+    r"(?:^|[;&|(`]|\b(?:exec|env)\s)\s*(?:(?:-\S+|\w+=\S*)\s+)*(?:\S*/)?(?:ssh|scp|sftp|autossh)(?:\s|$)",
+    re.MULTILINE,
+)
+# R37, D-074: each module that may build an ssh command, and the one function of it that does.
+SSH_MODULES = {"remote.py": "ssh_argv"}
 SUDO_WORD = re.compile(r"(^|[\s;&|(`])(\S*/)?(sudo|pkexec)(\s|$)")
 SYSTEM_CALL = re.compile(r"^(\S*/)?(systemctl|systemd-run)(\s|$)")
 
@@ -76,7 +83,7 @@ def _docstring_ids(tree: ast.Module) -> set[int]:
 
 
 def ssh_violations(name: str, text: str) -> list[str]:
-    """String constants starting with the ssh binary, bare or path-qualified, alone or as a shell command.
+    """String constants that hold a command of the ssh family (ssh, scp, sftp, autossh), bare or path-qualified, alone or inside a shell command.
 
     Docstrings are skipped (prose may mention ssh); a lookalike such as "sshd_config" is not the binary.
     """
@@ -88,8 +95,21 @@ def ssh_violations(name: str, text: str) -> list[str]:
         if isinstance(node, ast.Constant)
         and isinstance(node.value, str)
         and id(node) not in docstrings
-        and SSH_COMMAND.match(node.value)
+        and SSH_COMMAND.search(node.value)
     ]
+
+
+def refers_to(text: str, name: str) -> bool:
+    """Whether the source names `name` in code: as a name, an attribute, an import (a star import could be one) or a string equal to it, as `getattr` would take. Prose in docstrings and comments does not count."""
+    tree = ast.parse(text)
+    docstrings = _docstring_ids(tree)
+    return any(
+        (isinstance(node, ast.Name) and node.id == name)
+        or (isinstance(node, ast.Attribute) and node.attr == name)
+        or (isinstance(node, ast.alias) and node.name in (name, "*"))
+        or (isinstance(node, ast.Constant) and node.value == name and id(node) not in docstrings)
+        for node in ast.walk(tree)
+    )
 
 
 def _owner(node: ast.expr, aliases: dict[str, str]) -> str | None:
@@ -161,6 +181,49 @@ def test_scanners_catch_violations() -> None:
     assert ssh_violations("x.py", 'cmd = "./ssh -L 1:2:3 host"')
     assert ssh_violations("x.py", 'cmd = f"ssh {host} true"')
     assert ssh_violations("x.py", 'shutil.which("ssh")')
+    for program in ("scp", "sftp", "autossh", "/usr/bin/scp"):
+        assert ssh_violations("x.py", f'run(["{program}", "a", "second-host:b"])')
+        assert ssh_violations("x.py", f'run(["sh", "-c", "{program} a second-host:b"])')
+    for shell in (
+        "exec ssh second-host true",
+        "exec  /usr/bin/ssh second-host true",
+        "env ssh second-host true",
+        "env -i A=1 B= ssh second-host true",
+        "/usr/bin/env A=1 scp a second-host:b",
+        "A=1 ssh second-host true",
+        "cd /tmp; ssh second-host true",
+        "cd /tmp;ssh second-host true",
+        "true && ssh second-host true",
+        "false || ssh second-host true",
+        "sleep 1 & ssh second-host true",
+        "echo x | ssh second-host cat",
+        "x=$(ssh second-host true)",
+        "x=`ssh second-host true`",
+        "(ssh second-host true)",
+        "set -e\\nssh second-host true",
+        "set -e\\n  exec autossh -M 0 second-host",
+    ):
+        assert ssh_violations("x.py", f'run(["sh", "-c", "{shell}"])'), shell
+    for harmless in (
+        "the ssh forward is a user unit",
+        "exec sshd -D",
+        "env | grep sshpass",
+        "ls /etc/ssh; cat /etc/ssh/ssh_config",
+        "an env of ssh_config values",
+        "describe-ssh --help",
+        "scp_like = 1",
+    ):
+        assert not ssh_violations("x.py", f'm = "{harmless}"'), harmless
+    assert refers_to("from pastore.remote import ssh_argv\n", "ssh_argv")
+    assert refers_to("from pastore.remote import ssh_argv as build\n", "ssh_argv")
+    assert refers_to("from pastore.remote import *\n", "ssh_argv")
+    assert refers_to("from pastore import remote\nargv = remote.ssh_argv('h', [])\n", "ssh_argv")
+    assert refers_to("import pastore.remote as r\nbuild = r.ssh_argv\n", "ssh_argv")
+    assert refers_to("build = getattr(remote, 'ssh_argv')\n", "ssh_argv")
+    assert refers_to("def ssh_argv_other(): ...\nssh_argv = ssh_argv_other\n", "ssh_argv")
+    assert not refers_to('"""Uses `remote.ssh_argv` through `remote.call`."""\n', "ssh_argv")
+    assert not refers_to("from pastore import remote\nremote.call('h', ['status'])\n", "ssh_argv")
+    assert not refers_to("x = 'see ssh_argv in remote'  # ssh_argv\n", "ssh_argv")
     assert not ssh_violations("x.py", 'path = "/etc/ssh/sshd_config"\nunit = "sshd.service"')
     assert not ssh_violations("x.py", 'run(["sshpass", "-V"])')
     assert not ssh_violations("x.py", 'p = "/etc/ssh/sshd_config"\nq = "/etc/ssh/ssh_config"')
@@ -181,14 +244,39 @@ def test_invariant_never_sudo() -> None:
     assert found == []
 
 
+def _functions_naming_ssh(text: str) -> list[str]:
+    """The function each ssh-command string constant sits in ("" at module level), one entry per constant."""
+    tree = ast.parse(text)
+    docstrings = _docstring_ids(tree)
+    owners = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.Module):
+            continue
+        name = "" if isinstance(node, ast.Module) else node.name
+        owners += [
+            name
+            for child in ast.iter_child_nodes(node)
+            for sub in ast.walk(child)
+            if not isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef)
+            and isinstance(sub, ast.Constant)
+            and isinstance(sub.value, str)
+            and id(sub) not in docstrings
+            and SSH_COMMAND.search(sub.value)
+        ]
+    return owners
+
+
 def test_invariant_never_ssh() -> None:
-    """No module under pastore/ (the gateway included) builds an ssh command; the user unit owns the executor link."""
-    found = [
-        v
-        for p in _all_sources()
-        for v in ssh_violations(str(p.relative_to(PACKAGE)), p.read_text())
-    ]
-    assert found == []
+    """No module under pastore/ (the gateway included) builds a command of the ssh family, but one: `remote.py`, in `ssh_argv` alone, which no other module names, so every call goes through that module's own functions (R37, D-074); the user unit owns the executor link."""
+    sources = {str(p.relative_to(PACKAGE)): p.read_text() for p in _all_sources()}
+    found = {name: ssh_violations(name, text) for name, text in sources.items()}
+    assert [v for name, hits in found.items() if name not in SSH_MODULES for v in hits] == []
+    for module, function in SSH_MODULES.items():
+        assert len(found[module]) == 1
+        assert _functions_naming_ssh(sources[module]) == [function]
+        named = [name for name, text in sources.items() if refers_to(text, function)]
+        assert named == [module]
+    assert _functions_naming_ssh('X = "ssh"\n\ndef f():\n    return ["ssh", "h"]\n') == ["", "f"]
 
 
 def test_invariant_no_real_clock_in_decision_code() -> None:

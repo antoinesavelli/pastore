@@ -57,6 +57,64 @@ def test_open_creates_wal_schema_and_reopens(paths: StatePaths) -> None:
     open_state(paths).close()
 
 
+def test_what_the_watch_keeps_between_reads_is_one_meta_value_that_survives_a_reopen(
+    paths: StatePaths,
+) -> None:
+    state = open_state(paths)
+    assert state.workload_trouble() is None  # nothing stored is not "no trouble"
+    state.set_workload_trouble(None, ())
+    assert state.workload_trouble() == (None, frozenset())
+    state.set_workload_trouble(T0, {"link", "feed"})
+    state.close()
+    conn = sqlite3.connect(paths.db)
+    assert conn.execute("SELECT value FROM meta WHERE key='workload_trouble'").fetchone() == (
+        json.dumps({"at": T0.isoformat(), "bad": ["feed", "link"]}),
+    )
+    conn.close()
+    state = open_state(paths, readonly=True)
+    assert state.workload_trouble() == (T0, {"feed", "link"})
+    state.close()
+    state = open_state(paths)
+    state.clear_workload_trouble()
+    assert state.workload_trouble() is None
+    state.close()
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        "",
+        "not json",
+        "null",
+        "[]",
+        "{}",
+        '{"at": null}',
+        '{"bad": []}',
+        '{"at": 5, "bad": []}',
+        '{"at": "yesterday", "bad": []}',
+        '{"at": "2026-10-24T02:00:00", "bad": []}',  # no zone
+        '{"at": null, "bad": "link"}',
+        '{"at": null, "bad": [1]}',
+        '{"at": null, "bad": [["link"]]}',
+        '{"at": null, "bad": null}',
+    ],
+)
+def test_a_stored_watch_memory_that_is_not_one_reads_as_nothing_stored(
+    paths: StatePaths, stored: str
+) -> None:
+    """The dispatcher holds the other hosts when nothing is stored, so a damaged value must not read as "no trouble"."""
+    state = open_state(paths)
+    state.set_workload_trouble(None, ())
+    state.close()
+    conn = sqlite3.connect(paths.db)
+    with conn:
+        conn.execute("UPDATE meta SET value=? WHERE key='workload_trouble'", (stored,))
+    conn.close()
+    state = open_state(paths)
+    assert state.workload_trouble() is None
+    state.close()
+
+
 RETIRED = "legacy"
 
 

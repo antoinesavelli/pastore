@@ -28,6 +28,7 @@ from pastore.policy_watch import parse_watch, render_watch
 from pastore.spec import (
     EXCLUDABLE_KINDS,
     SOURCE_KINDS,
+    SSH_ALIAS,
     WORKSTATION,
     Host,
     Level,
@@ -50,6 +51,10 @@ LEVELS = {level.name.lower(): level for level in Level}
 MAX_COMM = 15
 MERGE_TAG = "tag:yaml.org,2002:merge"
 JOB_SHARE: dict[str, Callable[[object], Any]] = {"job_cpus": positive, "job_mem_gib": positive}
+# R37: on any other host the share comes with the ssh Host alias of its job runner.
+AWAY_SHARE = JOB_SHARE | {
+    "job_ssh": matching(re.compile(SSH_ALIAS), "an ssh Host alias (letters, digits, . _ -)")
+}
 HEADER = (
     "# The single human gate: only the task+model pairs listed under `jobs` ever run, in this order"
     " (first = highest priority).\n"
@@ -59,8 +64,10 @@ HEADER = (
     "# Each host's context is its Ollama's default context length in tokens;"
     " placement counts KV cache per slot at it (D-041).\n"
     "# Each host's vram_gib is the usable VRAM its Ollama reports, in GiB (D-050).\n"
-    "# A CPU job (a task with `needs`) is listed by its task alone. The workstation's job_cpus and job_mem_gib are"
-    " what such jobs may use together (R36).\n"
+    "# A CPU job (a task with `needs`) is listed by its task alone. A host's job_cpus and job_mem_gib are"
+    " what such jobs may use on it together (R36);\n"
+    "# on a host other than the workstation they come with job_ssh, the ssh Host alias of its job runner,"
+    " and jobs go there first (R37).\n"
 )
 
 
@@ -123,10 +130,10 @@ def _parse_host(name: object, body: object, problems: list[str]) -> Host | None:
         "parallel": positive,
         "context": positive,
     }
-    if isinstance(body, dict) and JOB_SHARE.keys() & body.keys():  # R36: optional, both or neither
-        shape |= JOB_SHARE
-        if name != WORKSTATION:
-            problems.append(f"host {name!r}: a share for jobs is read on {WORKSTATION!r} only")
+    # R36, R37: a share is optional, all of it or none.
+    share = JOB_SHARE if name == WORKSTATION else AWAY_SHARE
+    if isinstance(body, dict) and share.keys() & body.keys():
+        shape |= share
     fields = check_fields(f"host {name!r}", body, shape, problems)
     return None if fields is None else Host(name, **fields)
 
@@ -459,6 +466,8 @@ def _host_line(host: Host) -> str:
     )
     if host.job_cpus:
         fields += f", job_cpus: {host.job_cpus}, job_mem_gib: {host.job_mem_gib}"
+    if host.job_ssh:
+        fields += f", job_ssh: {quote(host.job_ssh)}"
     return f"  {yaml_key(host.name)}: {{{fields}}}"
 
 

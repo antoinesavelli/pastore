@@ -1,9 +1,11 @@
-"""The fleet dispatcher: each tick heartbeats, honours stop and run-now requests, watches every running job, places the ready ones, and records any watched-workload disruption that overlaps an executor run (R35); a tick is bounded at 60 s (D-050 (6)).
+"""The fleet dispatcher: each tick heartbeats, honours stop and run-now requests, reads the watched workload (recording a disruption that overlaps an executor run, R35, and stopping and holding the runs on other hosts while it is in trouble, R37), watches every running job and places the ready ones, never a CPU job whose last run may still be on another host (R37); a tick is bounded at 60 s (D-050 (6)).
 
-Depends on: policy (PolicyCache), manifest, state (State, rows, lock), checks (Host), hosts (read_host), placement (place, cpu_wait, over_share), runner, run_end (Active, NoHandle, charge_crash, charge_failure, oom_killed, outage_reason, overdue, poll_run), tick_bound, contract (Started), spec, workload_watch.
+Depends on: policy (PolicyCache), manifest, state (State, rows, lock), checks (Host), hosts (read_host), placement (place, cpu_wait, job_hosts, nowhere), remote (ready), runner, run_end (Active, NoHandle, UNCONFIRMED, away, charge_crash, charge_failure, ended_itself, gone_by, host_lost, in_doubt, oom_killed, outage_reason, overdue, poll_run, sent_time_limit, settled), tick_bound, contract (Started), spec, workload_watch.
 """
 
 import math
+import os
+import re
 import signal
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -14,7 +16,7 @@ from pathlib import Path
 from subprocess import CompletedProcess
 from types import FrameType
 
-from pastore import workload_watch
+from pastore import remote, workload_watch
 from pastore.checks import (
     MIN_AVAILABLE_BYTES,
     CheckError,
@@ -30,20 +32,29 @@ from pastore.placement import (
     HostLoad,
     ModelFacts,
     cpu_wait,
+    job_hosts,
     kv_bytes_per_slot,
-    over_share,
+    nowhere,
     place,
 )
 from pastore.policy import Policy, PolicyCache
 from pastore.run_end import (
+    UNCONFIRMED,
     Active,
     NoHandle,
+    away,
     charge_crash,
     charge_failure,
+    ended_itself,
+    gone_by,
+    host_lost,
+    in_doubt,
     oom_killed,
     outage_reason,
     overdue,
     poll_run,
+    sent_time_limit,
+    settled,
 )
 from pastore.runner import (
     RunDir,
@@ -60,7 +71,6 @@ from pastore.spec import (
     Needs,
     RunReader,
     TaskSpec,
-    WatchConfig,
     canonical_model,
     idle_reason,
 )
@@ -77,11 +87,16 @@ from pastore.tick_bound import (
 STARVED_AFTER = timedelta(hours=24)
 TICK_S = 30.0
 PRUNE_EVERY = timedelta(days=1)
+# R37: how long another host gets no new CPU job after a run there ended `executor-down`.
+HOST_OUT = timedelta(minutes=15)
 
 RunIn = Callable[[Sequence[str], Path, Mapping[str, str]], CompletedProcess[str]]
 LoadManifest = Callable[[Path, str], dict[str, TaskSpec]]
 StartRun = Callable[[TaskSpec, RunDir, str, str, str, Mapping[str, str]], Started]
+# R37: the task, its run folder and id, the ssh alias of the other host's job runner, the commit to send, the base env.
+StartAway = Callable[[TaskSpec, RunDir, str, str, str, Mapping[str, str]], Started]
 Unit = tuple[TaskSpec, str]
+COMMIT = re.compile(r"[0-9a-f]{40,64}")
 
 
 @dataclass(frozen=True)
@@ -93,9 +108,20 @@ class Deps:
     host: Host
     run_in: RunIn
     start: StartRun
+    start_away: StartAway
     base_env: Mapping[str, str]
     ollama_url: str
     http_json: HttpJson
+
+
+@dataclass
+class Room:
+    """One host's room for CPU jobs in this tick: its share, the needs of the jobs running there, the memory available and the floor to leave."""
+
+    host: PolicyHost
+    running: list[Needs]
+    available: int
+    floor: int
 
 
 def iso(now: datetime) -> str:
@@ -116,6 +142,13 @@ class Dispatcher(CriticalSections):
         self.terminated = False
         self._refused: set[tuple[str, str]] = set()
         self._pruned_at: datetime | None = None
+        # R37: set by the watch each tick; while True nothing starts on a host other than the workstation.
+        self._held = False
+        self._troubled = False
+        # The other hosts that answered a sweep since this dispatcher started and since a run there last ended in
+        # doubt (none yet, so after a restart each must answer once), and what each one asked in this tick answered.
+        self._swept: set[str] = set()
+        self._asked: dict[str, int | None] = {}
 
     def recover(self, now: datetime) -> None:
         """Stop leftover scopes, return running rows to pending, charge only a second consecutive crash."""
@@ -138,23 +171,26 @@ class Dispatcher(CriticalSections):
     def tick(self, now: datetime) -> bool:
         """Run one decision step; False means the dispatcher should exit."""
         self._late = None
+        self._asked = {}
         self.state.heartbeat(now)
         policy = self.policy.current()
         if not self._handle_stop_request(now, policy):
             return False
+        self._watch_workload(now, policy)
         self._watch_all(now, policy)
         if self.draining:
             if not self.active:
                 return False
         else:
             self._dispatch(now, policy)
-        self._watch_workload(now, policy.watch)
         self._prune(now)
         return True
 
-    def _watch_workload(self, now: datetime, config: WatchConfig | None) -> None:
-        """R35: read the watched units' lines in this machine's journal against the executor runs and record a new overlap; it never acts on a run."""
-        if config is None:
+    def _watch_workload(self, now: datetime, policy: Policy) -> None:
+        """R35, R37: read the watched units' lines in this machine's journal, record a new overlap with an executor run, and while the workload is in trouble stop the runs on every other host and hold those hosts; unreadable signals hold them too."""
+        self._held = False
+        if policy.watch is None:
+            self.state.clear_workload_trouble()
             self.state.set_workload_watch("off")
             return
         spans = [
@@ -166,14 +202,23 @@ class Dispatcher(CriticalSections):
             )
             for row in self.state.executor_runs(now - workload_watch.KEEP_AFTER_END)
         ]
+        # What the last read left is kept in state.db, so a restart does not forget it; with nothing kept (a first
+        # start, a watch just added) nothing is known of the workload, which counts as a trouble seen now.
+        kept = self.state.workload_trouble()
+        trouble, bad = (now, frozenset()) if kept is None else kept
         reader = workload_watch.journal_reader(self.deps.host.run)
         try:
             with bounded(WATCH_BOUND_S):
-                found = workload_watch.watch(config, now, spans, reader)
+                found = workload_watch.watch(policy.watch, now, spans, reader, bad, trouble)
         except TickOverrun:
-            self.state.set_workload_watch(f"unreadable: over {WATCH_BOUND_S:g} s")
-            return
-        self.state.set_workload_watch(found.status)
+            found = workload_watch.Watch(f"unreadable: over {WATCH_BOUND_S:g} s", ())
+        # A read that failed says nothing, so it changes nothing of what is kept.
+        if not found.unreadable:
+            self.state.set_workload_trouble(found.trouble, found.bad)
+        until = found.held_until(now)
+        self._held = found.unreadable or until is not None
+        held = "" if until is None else f", other hosts held until {workload_watch.stamp(until)}"
+        self.state.set_workload_watch(found.status + held)
         for overlap in found.overlaps:
             if not self.state.has_event("workload-overlap", overlap.key()):
                 self.state.record_event(
@@ -183,6 +228,56 @@ class Dispatcher(CriticalSections):
                     f"{overlap.key()} {overlap.detail()}",
                 )
                 print(f"<4>pastore: workload-overlap {overlap.detail()}", file=sys.stderr)
+        if until is not None:
+            self._stop_away(now, until, policy)
+        self._troubled = until is not None
+
+    def _stop_away(self, now: datetime, until: datetime, policy: Policy) -> None:
+        """R37: the watched workload is in trouble, so every run still going on another host is stopped and its job returned to pending with no attempt counted; a run whose process had ended is left to its usual end."""
+        with self._critical():
+            going = [
+                a for a in self.active.values() if a.host != WORKSTATION and a.handle.poll() is None
+            ]
+            for active in going:
+                code = active.handle.stop(self.deps.host.run)
+                self._stopped(active, now, code, "workload-hold")
+            if going or not self._troubled:
+                stopped = ",".join(a.run_id for a in going) or "none"
+                text = f"workload-hold until {workload_watch.stamp(until)} stopped={stopped}"
+                print(f"<4>pastore: {text}", file=sys.stderr)
+        # A stop may not have got through, and a start sent before it may get through after it, so on every tick
+        # of the trouble each other host with a share is asked to stop and delete what it holds.
+        for host in job_hosts(policy.hosts):
+            if host.name != WORKSTATION:
+                self._sweep(host)
+
+    def _sweep(self, host: PolicyHost) -> int | None:
+        """R37: ask another host, once a tick and within WATCH_BOUND_S, to stop and delete every run it holds that pastore no longer has; the memory available there, or None when it did not answer."""
+        if host.name not in self._asked:
+            try:
+                with bounded(WATCH_BOUND_S):
+                    there = remote.ready(self.deps.host.run, host.job_ssh, self.active.keys())
+            except TickOverrun:
+                there = None
+            self._asked[host.name] = there
+            if there is not None:
+                self._swept.add(host.name)
+        return self._asked[host.name]
+
+    def _left_there(self, now: datetime, policy: Policy, spec: TaskSpec) -> bool:
+        """R37: whether the CPU job's last run may still be on another host, so that it must not start again: that run ended in doubt, the host has not answered a sweep since, and its time there is not certainly over."""
+        last = self.state.last_run(spec.ref, "")
+        if last is None or not in_doubt(last.host, last.status, last.detail):
+            return False
+        # The run's own time limit, as it was sent (the manifest may say another since); where the run's job file
+        # does not say, only the host's answer frees the job.
+        limit = sent_time_limit(self.deps.paths.runs_dir / last.run_id)
+        if limit and now >= gone_by(datetime.fromisoformat(last.started_at), limit):
+            return False
+        host = policy.hosts.get(last.host)
+        if last.host not in self._swept and host is not None and host.job_ssh:
+            self._sweep(host)
+        return last.host not in self._swept
 
     def _prune(self, now: datetime) -> None:
         """D-050 (7), D-052 (5): once a day, delete run folders over 30 days old except each pair's latest and every run awaiting review; stamped first, so a failure repeats daily."""
@@ -228,12 +323,14 @@ class Dispatcher(CriticalSections):
                 self._stopped(active, now, code)
             self.active.pop(active.run_id, None)
 
-    def _stopped(self, active: Active, now: datetime, code: int) -> None:
+    def _stopped(self, active: Active, now: datetime, code: int, detail: str = "") -> None:
+        if away(active) and not settled(active):  # R37: nothing says the stop got through
+            detail = f"{detail} {UNCONFIRMED}".strip()
         if active.spec.needs is not None:
             kill_scope(self.deps.host.run, active.run_id)
             forget_scope(self.deps.host.run, active.run_id)
         with self.state.transaction():
-            self._end_run(active, now, "stopped", code)
+            self._end_run(active, now, "stopped", code, detail)
             self.state.upsert_job(replace(self._job(active.spec, active.model), status="pending"))
         del self.active[active.run_id]
 
@@ -271,8 +368,11 @@ class Dispatcher(CriticalSections):
         if cpu:
             kill_scope(self.deps.host.run, active.run_id)
         lost = None
-        # A CPU job uses neither the gateway nor the executor, so no outage explains its end (R36).
-        if failed and not oom and not cpu:
+        # A CPU job uses neither the gateway nor the executor's Ollama, so no outage of those explains its end (R36);
+        # one that ran on another host ends as lost when its carrier says the host, not the job, ended it (R37).
+        if away(active):
+            lost = host_lost(active, timed_out)
+        elif failed and not oom and not cpu:
             lost = outage_reason(
                 active, policy, self.deps.http_json, self.deps.ollama_url, self.deps.host.run
             )
@@ -301,12 +401,14 @@ class Dispatcher(CriticalSections):
     ) -> None:
         spec = active.spec
         job = replace(self._job(spec, active.model), crash_streak=0)
-        if not timed_out and not oom and code in spec.ok_exit:
+        if not timed_out and not oom and code in spec.ok_exit and ended_itself(active):
             self._read(active, now, job, code)
             return
+        # R37: a carrier that ended with no word may have left its run on the other host.
+        doubt = UNCONFIRMED if away(active) and not settled(active) else ""
         with self.state.transaction():
             self._end_run(
-                active, now, "timeout" if timed_out else "failed", code, "oom" if oom else ""
+                active, now, "timeout" if timed_out else "failed", code, "oom" if oom else doubt
             )
             self._charge(now, charge_failure(job))
 
@@ -353,6 +455,9 @@ class Dispatcher(CriticalSections):
             raise RuntimeError(f"run {active.run_id} has no state row")
         ended = replace(run, status=status, ended_at=iso(now), exit_code=code, detail=detail)
         self.state.update_run(ended)
+        if active.spec.needs is not None and in_doubt(active.host, status, detail):
+            # R37: the run may still be there, so only what that host answers from now on counts.
+            self._swept.discard(active.host)
         text = f"{active.run_id} {status} {code}" + (f" {detail}" if detail else "")
         self.state.record_event(now, "run-end", active.spec.ref, text)
 
@@ -414,7 +519,7 @@ class Dispatcher(CriticalSections):
         """
         cpu = [(unit, needs) for unit in ready if (needs := unit[0].needs) is not None]
         models = [unit for unit in ready if unit[0].needs is None]
-        started, reason = self._place_cpu(now, policy.hosts[WORKSTATION], cpu, forced)
+        started, reason = self._place_cpu(now, policy, cpu, forced)
         placed, held = self._place_models(now, policy, models, forced)
         return placed + started, reason if held is None else held
 
@@ -434,34 +539,123 @@ class Dispatcher(CriticalSections):
         return 0, held
 
     def _place_cpu(
-        self, now: datetime, host: PolicyHost, units: list[tuple[Unit, Needs]], forced: Unit | None
+        self, now: datetime, policy: Policy, units: list[tuple[Unit, Needs]], forced: Unit | None
     ) -> tuple[int, str]:
-        """Start each ready CPU job that fits the workstation's share for jobs; the starts attempted and why the last one left waiting waits."""
-        reason = idle_reason("no-fit")
+        """Start each ready CPU job on the first host whose share for jobs it fits, another host before the workstation (R37); the starts attempted and why the last one left waiting waits."""
         if not units:
-            return 0, reason
-        try:
-            available = mem_available_bytes(self.deps.host)
-        except (CheckError, OSError):
-            available = 0
-        running = [a.spec.needs for a in self.active.values() if a.spec.needs is not None]
+            return 0, idle_reason("no-fit")
+        # R37: a job whose last run may still be on another host starts nowhere, or it could run twice at once.
+        waiting, units = self._left_waiting(now, policy, units)
+        rooms, reason = self._rooms(now, policy, [unit[0] for unit, _ in units])
+        if waiting:
+            reason = idle_reason("executor-down")
+            if forced is not None and forced in waiting:
+                self._refuse_run_now(now, forced[0].ref, forced[1], reason)
         attempted = 0
         for unit, needs in units:
-            wait = cpu_wait(host, running, needs, available, MIN_AVAILABLE_BYTES)
-            if wait is not None:
-                reason = wait
+            room, commit, wait = self._room_for(unit[0], needs, rooms)
+            if room is None:
+                reason = wait or reason
                 if unit is forced:
-                    self._refuse_run_now(now, unit[0].ref, unit[1], wait)
+                    self._refuse_run_now(now, unit[0].ref, unit[1], reason)
                 continue
             attempted += 1
-            if self._start_placed(now, unit, WORKSTATION, forced):
-                running.append(needs)
+            way = (room.host.job_ssh, commit) if commit else None
+            if self._start_placed(now, unit, room.host.name, forced, way):
+                room.running.append(needs)
         return attempted, reason
 
-    def _start_placed(self, now: datetime, unit: Unit, host: str, forced: Unit | None) -> bool:
+    def _left_waiting(
+        self, now: datetime, policy: Policy, units: list[tuple[Unit, Needs]]
+    ) -> tuple[list[Unit], list[tuple[Unit, Needs]]]:
+        """The ready CPU jobs whose last run may still be on another host, and the rest (R37)."""
+        waiting = [unit for unit, _ in units if self._left_there(now, policy, unit[0])]
+        return waiting, [(unit, needs) for unit, needs in units if unit not in waiting]
+
+    def _hosts_out(self, now: datetime) -> set[str]:
+        """The hosts a run ended `executor-down` on in the last HOST_OUT."""
+        return {
+            run.host
+            for run in self.state.executor_runs(now - HOST_OUT)
+            if run.ended_at is not None and idle_reason("executor-down") in run.detail.split()
+        }
+
+    def _workstation_memory(self) -> int:
+        """The workstation's available memory in bytes, 0 when it cannot be read (so nothing fits)."""
+        try:
+            return mem_available_bytes(self.deps.host)
+        except (CheckError, OSError):
+            return 0
+
+    def _running_needs(self, host: str) -> list[Needs]:
+        """The needs of the CPU jobs now running on the host."""
+        return [
+            a.spec.needs
+            for a in self.active.values()
+            if a.spec.needs is not None and a.host == host
+        ]
+
+    def _rooms(
+        self, now: datetime, policy: Policy, specs: list[TaskSpec]
+    ) -> tuple[list[Room], str]:
+        """The hosts that can take a CPU job in this tick, first choice first, and why a job with none of them waits."""
+        # Another host is asked (one ssh call, R37) only when a ready job could go there and the watch does not
+        # hold it; it is left out when it cannot be asked, still holds a run pastore no longer has, or a run there
+        # ended `executor-down` in the last HOST_OUT.
+        down = self._hosts_out(now)
+        rooms, reason = [], idle_reason("no-fit")
+        for host in job_hosts(policy.hosts):
+            if host.name == WORKSTATION:
+                available, floor = self._workstation_memory(), MIN_AVAILABLE_BYTES
+            elif self._held or not any(_may_send(spec, host) for spec in specs):
+                continue
+            else:
+                there = None if host.name in down else self._sweep(host)
+                if there is None:
+                    reason = idle_reason("executor-down")
+                    continue
+                available, floor = there, remote.MIN_AVAILABLE_BYTES
+            rooms.append(Room(host, self._running_needs(host.name), available, floor))
+        return rooms, reason
+
+    def _room_for(
+        self, spec: TaskSpec, needs: Needs, rooms: list[Room]
+    ) -> tuple[Room | None, str, str | None]:
+        """The first room the job may use and fits now, with the commit to send there ("" on the workstation); or no room, and why it waits on the last one it may use."""
+        wait = None
+        for room in rooms:
+            commit = self._commit_for(spec, room.host)
+            if commit is None:
+                continue
+            wait = cpu_wait(room.host, room.running, needs, room.available, room.floor)
+            if wait is None:
+                return room, commit, None
+        return None, "", wait
+
+    def _commit_for(self, spec: TaskSpec, host: PolicyHost) -> str | None:
+        """None when a CPU job may not or cannot run on the host; else "" on the workstation, where it runs in its working folder, and on another host the commit whose files it gets: HEAD of its consumer's folder."""
+        if spec.hosts and host.name not in spec.hosts:
+            return None
+        if host.name == WORKSTATION:
+            return ""
+        if not _may_send(spec, host):
+            return None
+        head = ["git", "-C", str(spec.root), "rev-parse", "--verify", "--quiet", "HEAD^{commit}"]
+        answer = self.deps.host.run(head)
+        commit = answer.stdout.strip()
+        return commit if answer.returncode == 0 and COMMIT.fullmatch(commit) else None
+
+    def _start_placed(
+        self,
+        now: datetime,
+        unit: Unit,
+        host: str,
+        forced: Unit | None,
+        way: tuple[str, str] | None = None,
+    ) -> bool:
         """Start the unit on the host and drop its run-now request, in one critical section; whether it started."""
         with self._critical():
-            started = self._start(now, *unit, host)
+            started = self._start(now, *unit, host, way)
             if unit is forced:
                 self.state.clear_run_now((unit[0].ref, unit[1]))
         return started
@@ -497,7 +691,7 @@ class Dispatcher(CriticalSections):
                 ),
             )
             for state in states
-            if state.reason is None
+            if state.reason is None and not (self._held and state.host.name != WORKSTATION)
         ]
 
     def _place_all(
@@ -603,7 +797,15 @@ class Dispatcher(CriticalSections):
             self.state.record_event(now, "starved", job.ref, detail)
             self.state.upsert_job(replace(job, starved_flagged=1))
 
-    def _start(self, now: datetime, spec: TaskSpec, model: str, host: str) -> bool:
+    def _start(
+        self,
+        now: datetime,
+        spec: TaskSpec,
+        model: str,
+        host: str,
+        way: tuple[str, str] | None = None,
+    ) -> bool:
+        """Record the run and start it: its own process in a scope here, or (`way`: ssh alias and commit) its carrier for a CPU job on another host (R37)."""
         with self._critical():
             run_id, run_dir = fresh_run_dir(self.deps.paths.runs_dir, now)
             run = RunRow(run_id, spec.ref, model, host, spec.fingerprint, "running", iso(now))
@@ -611,9 +813,12 @@ class Dispatcher(CriticalSections):
             self.state.upsert_job(replace(self._job(spec, model), status="running"))
             self.state.record_event(now, "run-start", spec.ref, f"{run_id} {model} {host}")
             try:
-                handle = self.deps.start(
-                    spec, run_dir, run_id, self.deps.ollama_url, model, self.deps.base_env
-                )
+                if way is not None:
+                    handle = self.deps.start_away(spec, run_dir, run_id, *way, self.deps.base_env)
+                else:
+                    handle = self.deps.start(
+                        spec, run_dir, run_id, self.deps.ollama_url, model, self.deps.base_env
+                    )
             except Exception as exc:  # noqa: BLE001 - every start failure is the counted could-not-start end
                 failed = Active(spec, model, host, run_id, run_dir, now, NoHandle())
                 self._finish(failed, now, 127, False)
@@ -630,9 +835,15 @@ def _listing_problem(policy: Policy, spec: TaskSpec, model: str) -> str | None:
         return None if model in spec.models else f"model {model!r} is not in the manifest's models"
     if model:
         return "a task with needs is listed without a model"
-    if over_share(policy.hosts[WORKSTATION], spec.needs):
-        return f"its needs are over the share for jobs on {WORKSTATION}"
-    return None
+    where = nowhere(policy.hosts, spec.needs, spec.hosts)
+    return None if where is None else f"its needs are over the share for jobs on {where}"
+
+
+def _may_send(spec: TaskSpec, host: PolicyHost) -> bool:
+    """Whether a CPU job may go to this other host at all: its `hosts` allow it, and its program is a relative path that stays inside its consumer's folder (a bare name or any other path is a program of the workstation, R5), so it travels with the commit."""
+    program = os.path.normpath(os.path.join(os.path.relpath(spec.cwd, spec.root), spec.argv[0]))
+    inside = "/" in spec.argv[0] and not os.path.isabs(program) and program.split("/")[0] != ".."
+    return (not spec.hosts or host.name in spec.hosts) and inside
 
 
 def _kv_per_slot(state: HostState, model: str) -> int | None:
