@@ -39,12 +39,20 @@ from tests import dashboard_fixtures as fixtures
 from tests.gateway_fakes import serve
 from tests.test_invariants import clock_violations
 
+FONTS = (
+    "DMSerifDisplay-Italic.woff",
+    "DMSerifDisplay-Regular.woff",
+    "LibreFranklin-Regular.woff",
+    "LibreFranklin-SemiBold.woff",
+)
+FONT_FOLDER = Path(server.__file__).with_name("fonts")
 ROUTES = {
     "/": "text/html",
     "/dashboard.js": "text/javascript",
     "/dashboard.css": "text/css",
     "/snapshot.json": "application/json",
     "/healthz": "text/plain",
+    **{f"/fonts/{name}": "font/woff" for name in FONTS},
 }
 UNKNOWN = "/nothing-here"
 HEADERS = {
@@ -64,6 +72,7 @@ class Reply(NamedTuple):
     content_type: str
     text: str
     headers: Any
+    body: bytes = b""
 
 
 class Clock:
@@ -117,7 +126,9 @@ class Rig:
     async def send(self, method: str, path: str, host: str | None = None) -> Reply:
         headers = {} if host is None else {"Host": host}
         async with self.session.request(method, self.url + path, headers=headers) as answer:
-            return Reply(answer.status, answer.content_type, await answer.text(), answer.headers)
+            body = await answer.read()
+            text = body.decode(errors="replace")
+            return Reply(answer.status, answer.content_type, text, answer.headers, body)
 
     async def get(self, path: str, host: str | None = None) -> Reply:
         return await self.send("GET", path, host)
@@ -166,11 +177,37 @@ def test_every_route_answers_get_with_its_type_and_the_four_headers() -> None:
             assert bodies["/"] == page.PAGE
             assert bodies["/dashboard.js"] == page.SCRIPT
             assert bodies["/dashboard.css"] == page.STYLE
+            for name in FONTS:
+                font = (await r.get(f"/fonts/{name}")).body
+                assert font[:4] == b"wOFF" and font == (FONT_FOLDER / name).read_bytes(), name
             given, _, _ = fixtures.load()
             assert json.loads(bodies["/snapshot.json"]) == build_snapshot(given, NOW)
             missing = await r.get(UNKNOWN)
             assert missing.status == 404
             assert_headers(missing)
+
+    run(scenario)
+
+
+def test_a_typeface_is_served_by_its_exact_name_and_nothing_else_under_that_path() -> None:
+    """The folder's other files, a folder listing and a path that climbs out of it are all 404."""
+    assert sorted(font.name for font in FONT_FOLDER.glob("*.woff")) == sorted(FONTS)
+    assert {"NOTICE.txt", "OFL.txt"} <= {other.name for other in FONT_FOLDER.iterdir()}
+
+    async def scenario() -> None:
+        async with rig() as r:
+            for path in (
+                "/fonts/",
+                "/fonts/NOTICE.txt",
+                "/fonts/OFL.txt",
+                "/fonts/..%2Fserver.py",
+                "/fonts/%2e%2e/server.py",
+                "/fonts/LibreFranklin-Regular.woff/",
+                "/fonts/librefranklin-regular.woff",
+            ):
+                reply = await r.get(path)
+                assert reply.status == 404, path
+                assert_headers(reply)
 
     run(scenario)
 
@@ -408,7 +445,9 @@ def test_the_page_holds_nothing_inline_and_loads_only_its_own_routes() -> None:
     assert sorted(markup.references) == ["/dashboard.css", "/dashboard.js"]
     assert set(markup.references) <= set(ROUTES)
     assert SINKS.findall(page.SCRIPT) == []
-    assert re.findall(r"url\(|@import", page.STYLE) == []
+    fonts = sorted(f"/fonts/{name}" for name in FONTS)
+    assert sorted(re.findall(r"url\(([^)]*)\)", page.STYLE)) == fonts
+    assert re.findall(r"@import|//|expression\(", page.STYLE) == []
     assert re.findall(r'fetch\("([^"]*)"', page.SCRIPT) == ["/snapshot.json"]
     assert SAMPLE_DATA in page.PAGE
 
@@ -423,9 +462,16 @@ def test_everything_that_sticks_to_the_top_is_in_one_box_so_nothing_overlaps() -
     assert re.findall(r"^(.*?) \{[^}]*position: (?:sticky|fixed)", page.STYLE, re.MULTILINE) == [
         "#notices"
     ]
-    box = page.PAGE.partition('<div id="notices">')[2].partition("</div>")[0]
+    box = page.PAGE.partition('<div id="notices"')[2].partition("</div>")[0]
     assert re.findall(r'id="([^"]*)"', box) == ["problem", "warnings"]
     assert "className" not in page.SCRIPT.partition("function showScheduler")[2]
+
+
+def test_only_the_warnings_and_the_refresh_problem_are_read_out_when_they_change() -> None:
+    """A line rewritten at every refresh, like the scheduler's, must not be a live region: a screen reader would repeat it."""
+    assert re.findall(r'id="([^"]*)"[^>]*role="status"', page.PAGE) == ["problem", "warnings"]
+    assert "if (said !== lastWarnings)" in page.SCRIPT
+    assert "if (line.textContent !== words) line.textContent = words;" in page.SCRIPT
 
 
 def test_the_page_has_words_for_every_kind_of_warning() -> None:

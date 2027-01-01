@@ -440,7 +440,7 @@
    },
    {
     "id": "cpu",
-    "title": "CPU + memory, tests and features",
+    "title": "CPU and memory, tests and features",
     "hosts": [
      {
       "host": "workstation",

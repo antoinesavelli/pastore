@@ -1,6 +1,6 @@
-"""The dashboard's web server: the page, its script and styles, the snapshot (collected at most once per 5 s) and a health answer; GET only.
+"""The dashboard's web server: the page, its script, styles and typefaces, the snapshot (collected at most once per 5 s) and a health answer; GET only.
 
-Depends on: aiohttp, pastore.dashboard.page and .shapes, pastore.gateway.server (the Host check).
+Depends on: aiohttp, pastore.dashboard.page and .shapes, pastore.gateway.server (the Host check), the `fonts/` folder beside this file.
 """
 
 import asyncio
@@ -8,6 +8,7 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from pathlib import Path
 
 from aiohttp import hdrs, web
 from aiohttp.typedefs import Handler, Middleware
@@ -18,6 +19,11 @@ from pastore.gateway.server import host_is_known
 
 COLLECT_EVERY = timedelta(seconds=5)
 COLLECT_TIMEOUT_S = 20.0
+# Read once at import; a typeface is served by its exact file name, never by a path a request names.
+FONTS = {
+    font.name: font.read_bytes()
+    for font in sorted(Path(__file__).with_name("fonts").glob("*.woff"))
+}
 HEADERS = {
     "Content-Security-Policy": "default-src 'self'",
     "X-Frame-Options": "DENY",
@@ -119,6 +125,13 @@ def _static(text: str, content_type: str) -> Handler:
     return handle
 
 
+def _typeface(body: bytes) -> Handler:
+    async def handle(request: web.Request) -> web.Response:
+        return web.Response(body=body, content_type="font/woff")
+
+    return handle
+
+
 def make_app(
     collect: Collect,
     build: Build,
@@ -142,6 +155,8 @@ def make_app(
     app.router.add_get("/", page)
     app.router.add_get("/dashboard.js", _static(SCRIPT, "text/javascript"))
     app.router.add_get("/dashboard.css", _static(STYLE, "text/css"))
+    for name, body in FONTS.items():
+        app.router.add_get(f"/fonts/{name}", _typeface(body))
     app.router.add_get("/snapshot.json", snapshot)
     app.router.add_get("/healthz", _static("ok\n", "text/plain"))
     return app

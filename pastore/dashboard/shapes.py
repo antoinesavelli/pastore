@@ -16,7 +16,7 @@ GIB = 1024**3
 GPU, CPU, OUTSIDE = "gpu", "cpu", "outside"
 BAND_TITLES: Mapping[str, str] = {
     GPU: "GPU, model work",
-    CPU: "CPU + memory, tests and features",
+    CPU: "CPU and memory, tests and features",
     OUTSIDE: "Outside pastore (view only)",
 }
 
