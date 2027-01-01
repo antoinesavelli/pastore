@@ -91,6 +91,9 @@ def _machine(inputs: Inputs, host: str, now: datetime) -> dict[str, object]:
         "mem_total_gib": _gib(use.mem_total_bytes) if use else None,
         "vram_used_gib": _gib(use.vram_used_bytes) if use else None,
         "vram_total_gib": _gib(use.vram_total_bytes) if use else None,
+        "gpu_load": use.gpu_load if use else None,
+        "gpu_temp_c": use.gpu_temp_c if use else None,
+        "gpu_watts": use.gpu_watts if use else None,
         **_stamp(reading, now),
     }
 

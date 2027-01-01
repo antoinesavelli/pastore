@@ -473,6 +473,22 @@ def test_only_the_warnings_and_the_refresh_problem_are_read_out_when_they_change
     assert "if (line.textContent !== words) line.textContent = words;" in page.SCRIPT
 
 
+def test_the_first_screen_is_the_glance_and_the_rest_is_folded_away() -> None:
+    """D-081, D-083: the state, the counts, the cards and the warnings are outside the closed Details."""
+    first, _, folded = page.PAGE.partition("<details>\n")
+    assert all(f'id="{name}"' in first for name in ("state", "counts", "notices", "summary"))
+    assert all(f'id="{name}"' in folded for name in ("scheduler", "key", "bands", "footer"))
+    assert "clear" not in page.PAGE.lower(), "nothing on this page speaks for more than this page"
+
+
+def test_a_hidden_machine_loses_its_bars_only() -> None:
+    """D-081: hiding a machine must never hide its waiting jobs, its place in the timeline or a warning about it."""
+    assert 'id="machines"' in page.PAGE.partition("<details>\n")[0]
+    hide = page.SCRIPT.partition("function hidePanels() {")[2].partition("\n}")[0]
+    assert re.findall(r'querySelectorAll\("([^"]*)"\)', hide) == [".panel"]
+    assert page.SCRIPT.count("hidden.has(") == 2
+
+
 def test_the_warnings_box_is_off_the_page_while_it_is_empty() -> None:
     """An empty box that takes the keyboard's focus is a stop with nothing in it; both of its writers tidy it."""
     assert '<div id="notices" role="region"' in page.PAGE

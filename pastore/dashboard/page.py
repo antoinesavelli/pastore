@@ -16,7 +16,10 @@ PAGE = f"""<!DOCTYPE html>
 </head>
 <body>
 <header>
-<h1>pastore <em>slots, what was asked, what is really used</em></h1>
+<h1>pastore</h1>
+<p id="state"></p>
+<p id="counts"></p>
+<div id="machines" role="group" aria-label="Machines to show"></div>
 <p id="asof">Loading the first data.</p>
 <noscript><p>This page needs JavaScript to draw the data.</p></noscript>
 </header>
@@ -26,6 +29,8 @@ PAGE = f"""<!DOCTYPE html>
 <section id="warnings" class="banner" role="status" hidden></section>
 </div>
 <section id="summary" aria-label="At a glance" hidden></section>
+<details>
+<summary>Details</summary>
 <p id="scheduler" hidden></p>
 <p id="key">
 <span><span class="swatch fill ask"></span>set aside by pastore, from estimates</span>
@@ -35,6 +40,7 @@ PAGE = f"""<!DOCTYPE html>
 </p>
 <main id="bands"></main>
 <footer id="footer"></footer>
+</details>
 </body>
 </html>
 """
@@ -55,6 +61,15 @@ const LEVELS = new Map([
 ]);
 let lastGood = null;
 let lastWarnings = "";
+const SLOT_MS = 10000;
+const SLOTS = 30;
+const LOADS = new Map();
+/* The machines whose bars this browser leaves out. A browser that refuses storage forgets them at a reload. */
+const HIDDEN = "pastore-hidden-machines";
+let hidden = new Set();
+try {
+  hidden = new Set(JSON.parse(localStorage.getItem(HIDDEN)));
+} catch {}
 
 function el(tag, cls, ...kids) {
   const node = document.createElement(tag);
@@ -441,15 +456,15 @@ function jobList(sources) {
 
 /* The server sends a warning as names and numbers; the words are here. A kind it does not know is still shown. */
 const WARNINGS = new Map([
-  ["scheduler-down", () => "pastore's scheduler is not running: no job starts, and jobs shown as running may have stopped."],
-  ["host-unreachable", (w) => `${w.host} does not answer: its figures below are old or missing.`],
-  ["source-stale", (w) => `Old figures: ${sourceName(w.name)} was not read again.`],
-  ["source-unread", (w) => `No figures: ${sourceName(w.name)} cannot be read.`],
-  ["group-stale", (w) => `Old figures: ${w.name} on ${w.host} was not read again.`],
-  ["group-unread", (w) => `No figures: ${w.name} on ${w.host} cannot be read.`],
-  ["job-over-ask", (w) => `Job ${w.name} on ${w.host} uses ${w.value} ${w.unit}, more than the ${w.limit} it asked for.`],
-  ["model-over-ask", (w) => `Model ${w.name} on ${w.host} uses ${w.value} ${w.unit}, more than the ${w.limit} expected of it.`],
-  ["job-waiting", (w) => `Job ${[w.name, w.model].filter(Boolean).join(", ")} has waited ${span(w.value)}, more than ${span(w.limit)}.`],
+  ["scheduler-down", () => "Scheduler stopped: no job starts."],
+  ["host-unreachable", (w) => `${w.host} does not answer.`],
+  ["source-stale", (w) => `Old figures: ${sourceName(w.name)}.`],
+  ["source-unread", (w) => `No figures: ${sourceName(w.name)}.`],
+  ["group-stale", (w) => `Old figures: ${w.name} on ${w.host}.`],
+  ["group-unread", (w) => `No figures: ${w.name} on ${w.host}.`],
+  ["job-over-ask", (w) => `${w.name}: uses ${w.value} ${w.unit}, asked for ${w.limit}.`],
+  ["model-over-ask", (w) => `${w.name}: uses ${w.value} ${w.unit}, expected ${w.limit}.`],
+  ["job-waiting", (w) => `${[w.name, w.model].filter(Boolean).join(", ")}: waiting ${span(w.value)}.`],
 ]);
 
 function warningText(warning) {
@@ -475,119 +490,291 @@ function tidyNotices() {
   if (cue && cue.textContent !== words) cue.textContent = words;
 }
 
-function stat(label, value, words) {
-  const extra = words ? [el("span", "note", `(${words})`)] : [];
-  return el("div", "stat", el("b", "", value), el("span", "label", label), ...extra);
+/* The first screen rounds to one decimal; Details keeps the figures as they came. */
+function tenth(value) {
+  return typeof value === "number" ? Math.round(10 * value) / 10 : value;
 }
 
-function line(label, words) {
-  return el("p", "line", el("span", "label", label), words);
+/* The load graphs: what this page itself saw in the last SLOTS x SLOT_MS, the highest reading of each slot. */
+function remember(name, percent, at) {
+  const slot = Math.floor(new Date(at) / SLOT_MS);
+  const seen = LOADS.get(name) || new Map();
+  LOADS.set(name, seen);
+  if (percent !== null) seen.set(slot, Math.max(percent, seen.get(slot) || 0));
+  for (const old of seen.keys()) if (old <= slot - SLOTS) seen.delete(old);
+  return Array.from({ length: SLOTS }, (_, index) => seen.get(slot - SLOTS + 1 + index));
 }
 
-function named(label, jobs) {
-  const names = jobs.slice(0, 3).map((job) => (job.model ? `${job.ref} (${job.model})` : job.ref));
-  if (jobs.length > 3) names.push(`and ${jobs.length - 3} more`);
-  return line(label, names.join(", "));
-}
-
-function share(name, used, total, why) {
-  if (typeof used === "number" && total) return `${name} ${Math.round((100 * used) / total)}%`;
-  return `${name} ${DASH} (${why || "not measured"})`;
-}
-
-function machineLine(host) {
-  const { machine } = host;
-  const why = note(known(machine) ? 0 : null, machine);
-  const words = known(machine)
-    ? [
-        share("graphics memory", machine.vram_used_gib, machine.vram_total_gib),
-        share("CPUs", machine.cpus, machine.cpu_count, machine.cpus_note),
-        share("memory", machine.mem_used_gib, machine.mem_total_gib),
-      ].join(", ") + " in use"
-    : DASH;
-  return line(`All of ${host.host}`, why ? `${words} (${why})` : words);
-}
-
-function setAside(name, asked, used, unit, askStamp, useStamp) {
-  const words = (value, stamp) => {
-    const seen = shown(value, stamp);
-    return seen === null || seen === undefined ? DASH : `${seen}${unit}`;
-  };
-  return `${name} ${words(asked, askStamp)} set aside, ${words(used, useStamp)} used`;
-}
-
-/* pastore's own share of one machine, with the same sources as the bars below; a dash there is explained in its band. */
-function pastoreLine(name, gpu, cpu, jobs) {
-  const parts = [];
-  if (gpu) {
-    const asked = combine(gpu.real, jobs);
-    parts.push(setAside("graphics memory", gpu.ask.vram_gib, gpu.real.vram_gib, " GiB", asked, gpu.real));
-  }
-  if (cpu && (cpu.capacity.cpus || cpu.capacity.mem_gib || cpu.running.length)) {
-    const used = combine(jobs, ...cpu.running.map((run) => run.real));
-    parts.push(setAside("CPUs", cpu.ask.cpus, cpu.real.cpus, "", jobs, used));
-    parts.push(setAside("memory", cpu.ask.mem_gib, cpu.real.mem_gib, " GiB", jobs, used));
-  } else if (cpu) {
-    parts.push("no CPU or memory share");
-  }
-  const words = parts.join("; ");
-  return line(`pastore on ${name}`, words.includes(DASH) ? `${words} (${DASH}: not read, see its band below)` : words);
-}
-
-/* One total only when every front door was read; else a dash, with each machine's own count in words. */
-function requestsStat(hosts) {
-  const doors = hosts.filter((host) => host.calls);
-  const count = (host) => Object.values(host.calls.queued || {}).reduce((a, b) => a + b, 0);
-  const label = "Model requests waiting";
-  if (!doors.length) return stat(label, DASH, "no front door");
-  if (doors.every((host) => known(host.calls))) {
-    const total = doors.reduce((sum, host) => sum + count(host), 0);
-    return stat(label, total, note(0, combine(...doors.map((host) => host.calls))));
-  }
-  const each = doors.map((host) => {
-    if (!known(host.calls)) return `${host.host}: not read, ${note(null, host.calls)}`;
-    const old = note(0, host.calls);
-    return `${host.host}: ${count(host)}${old ? `, ${old}` : ""}`;
+/* An old reading is shown with its time, but not drawn as the load of this moment. */
+function load(name, percent, at, stamp, words, why) {
+  const columns = remember(name, stamp.state === "current" ? percent : null, at).map((value) => {
+    const column = el("i", "");
+    column.style.height = value === undefined ? "0" : `${Math.max(2, Math.min(100, value))}%`;
+    return column;
   });
-  return stat(label, DASH, each.join("; "));
+  const graph = el("div", "graph", ...columns);
+  graph.ariaHidden = "true";
+  const small = [percent === null ? "" : words, note(percent, stamp, why)].filter(Boolean).join(", ");
+  return el(
+    "div",
+    "",
+    el("p", "label", "Load, last 5 minutes"),
+    el("p", "big", el("b", "", percent === null ? DASH : Math.round(percent)), percent === null ? "" : " %", el("span", "note", small)),
+    graph,
+  );
 }
 
-/* The few things to read first. A count from an unread source is a dash with the reason, never a zero. */
-function summary(snapshot, jobs, warnings) {
-  const hosts = snapshot.bands.flatMap((band) => band.hosts);
-  const waiting = snapshot.bands
-    .flatMap((band) => band.waiting || [])
-    .sort((a, b) => new Date(a.ready_since) - new Date(b.ready_since));
-  const running = hosts.flatMap((host) => host.running || []);
-  const other = snapshot.bands.flatMap((band) => band.other || []);
-  const count = (number) => (known(jobs) ? number : DASH);
-  const why = note(known(jobs) ? 0 : null, jobs);
-  const jobsWord = (number, word) => `${number === 1 && known(jobs) ? "Job" : "Jobs"} ${word}`;
-  const stats = [
-    stat(jobsWord(running.length, "running"), count(running.length), why),
-    stat(jobsWord(waiting.length, "waiting"), count(waiting.length), why),
+/* One resource with a size: amber from 85 percent full, red from 95. An unread one is a dashed line, never an empty bar. */
+function gauge(label, used, total, stamp, words) {
+  const seen = total ? shown(used, stamp) : null;
+  const percent = seen === null ? 0 : (100 * seen) / total;
+  const bar = el("div", seen === null ? "bar unread" : "bar");
+  if (seen > 0) {
+    const fill = el("div", `fill ${percent >= 95 ? "full" : percent >= 85 ? "high" : "machine"}`);
+    fill.style.width = `${Math.min(100, percent)}%`;
+    bar.append(fill);
+  }
+  const small = [words, note(seen, stamp)].filter(Boolean).join(", ");
+  return el(
+    "div",
+    "",
+    el("p", "label", label),
+    el("p", "big", el("b", "", seen === null ? DASH : tenth(seen)), seen === null ? "" : ` / ${tenth(total)} GiB`, el("span", "note", small)),
+    bar,
+  );
+}
+
+function small(label, value, unit) {
+  return el("div", "", el("p", "label", label), el("p", "", el("b", "", value === null ? DASH : Math.round(value)), ` ${value === null ? "" : unit}`));
+}
+
+function minutes(from, to) {
+  return Math.max(0, Math.floor((new Date(to) - new Date(from)) / 60000));
+}
+
+function dot(job) {
+  return el("span", job.model ? "dot" : "dot cpu", "");
+}
+
+/* A running job, in the card of the machine it runs on. */
+function jobBox(run, now) {
+  const { ask, real } = run;
+  const use = run.model
+    ? [real.vram_gib, ask.estimate_gib, "GiB"]
+    : [real.cpus === undefined ? null : real.cpus, ask.cpus, "CPUs"];
+  const words = [`running ${span(minutes(run.started_at, now))}`];
+  if (typeof use[0] === "number") words.push(`uses ${tenth(use[0])} ${use[2]}`);
+  if (typeof use[1] === "number") words.push(`asked ${tenth(use[1])} ${use[2]}`);
+  return el(
+    "div",
+    run.model ? "job" : "job cpu",
+    el("p", "", el("strong", "", run.ref), el("span", "note", ` ${run.model}`)),
+    el("p", "note", words.join(" \u00b7 ")),
+  );
+}
+
+function callWords(calls) {
+  if (!known(calls)) return `model requests: ${note(null, calls)}`;
+  const queued = Object.entries(calls.queued || {}).filter(([, number]) => number > 0);
+  const total = queued.reduce((sum, [, number]) => sum + number, 0);
+  const who = queued.map(([level, number]) => `${LEVELS.get(level) || level} ${number}`).join(", ");
+  return `model requests: ${calls.in_flight} running, ${total} waiting${who ? ` (${who})` : ""}`;
+}
+
+function card(host, title, ...kids) {
+  const box = el("section", "panel", el("h3", "", host, el("span", "note", title)), ...kids);
+  box.dataset.host = host;
+  return box;
+}
+
+/* Where the whole card is not measured, its memory is the loaded models' against pastore's limit, and it says so. */
+function gpuPanel(host, now) {
+  const { machine, real, capacity } = host;
+  const whole = shown(machine.vram_used_gib, machine) !== null;
+  const memory = whole
+    ? gauge("Memory", machine.vram_used_gib, machine.vram_total_gib, machine)
+    : gauge("Memory", real.vram_gib, capacity.vram_gib, real, "loaded models only");
+  const percent = shown(machine.gpu_load === undefined ? null : machine.gpu_load, machine);
+  const models = known(real)
+    ? host.models.map((model) => el("span", "chip", model.name, el("span", "note", typeof model.real_gib === "number" ? ` ${tenth(model.real_gib)} GiB` : "")))
+    : [el("span", "note", note(null, real))];
+  return card(
+    host.host,
+    callWords(host.calls),
+    el("div", "pair", load(`gpu:${host.host}`, percent, now, machine, ""), memory),
+    el(
+      "div",
+      "trio",
+      small("Temperature", shown(machine.gpu_temp_c === undefined ? null : machine.gpu_temp_c, machine), "\u00b0C"),
+      small("Power", shown(machine.gpu_watts === undefined ? null : machine.gpu_watts, machine), "W"),
+      el("div", "", el("p", "label", "Models loaded"), el("p", "chips", ...(models.length ? models : ["none"]))),
+    ),
+    ...host.running.map((run) => jobBox(run, now)),
+  );
+}
+
+/* Who takes the machine: pastore's own CPU jobs, then the groups it measures, busiest first; one at zero is left to
+   Details. They can overlap, so no total is made. */
+function users(host, groups, jobs) {
+  const used = combine(jobs, ...host.running.map((run) => run.real));
+  const row = (name, cpus, memory, stamp, why) => [
+    name,
+    figure(tenth(cpus), "", stamp, why),
+    figure(tenth(memory), "", stamp),
   ];
-  const lines = [];
+  const rows = groups
+    .filter((group) => group.active !== false && !(tenth(group.cpus) === 0 && tenth(group.mem_gib) === 0))
+    .sort((a, b) => b.cpus - a.cpus || b.mem_gib - a.mem_gib)
+    .map((group) => row(group.name, group.cpus, group.mem_gib, group, group.cpus_note));
+  if (host.running.length) {
+    rows.unshift(row(el("strong", "", "pastore's jobs"), host.real.cpus, host.real.mem_gib, used));
+  }
+  if (!rows.length) return [];
+  const list = table(["Using it", "CPUs", "GiB"], rows);
+  list.className = "compact";
+  return [list];
+}
+
+function cpuPanel(host, groups, jobs, now) {
+  const { machine } = host;
+  const cpus = machine.cpu_count ? shown(machine.cpus, machine) : null;
+  const percent = cpus === null ? null : (100 * cpus) / machine.cpu_count;
+  return card(
+    host.host,
+    "",
+    el(
+      "div",
+      "pair",
+      load(`cpu:${host.host}`, percent, now, machine, `${tenth(cpus)} of ${machine.cpu_count} CPUs`, machine.cpus_note),
+      gauge("Memory", machine.mem_used_gib, machine.mem_total_gib, machine),
+    ),
+    ...host.running.map((run) => jobBox(run, now)),
+    ...users(host, groups, jobs),
+  );
+}
+
+const DAY_MS = 24 * 3600 * 1000;
+const BROKEN = new Set(["failed", "timeout", "crashed", "reader-failed"]);
+
+/* What ran where in the last day. Only the newest ended runs are in the data, so an older one can be missing. */
+function timeline(hosts, runs, now) {
+  const end = new Date(now).getTime();
+  const place = (time) => (100 * (time - end + DAY_MS)) / DAY_MS;
+  const block = (run) => {
+    const from = Math.max(0, place(new Date(run.started_at).getTime()));
+    const to = run.ended_at ? place(new Date(run.ended_at).getTime()) : 100;
+    const kind = BROKEN.has(run.status) ? " broken" : run.model ? "" : " cpu";
+    const node = el("span", `block${kind}${run.ended_at ? "" : " live"}`, to - from > 7 ? run.ref : "");
+    node.style.left = `${from}%`;
+    node.style.width = `${Math.max(0, to - from)}%`;
+    const ended = run.ended_at ? `to ${when(run.ended_at)}` : "until now";
+    node.title = `${run.ref} ${run.model}, ${when(run.started_at)} ${ended}, ${run.status}`;
+    return node;
+  };
+  const marks = [];
+  const mark = new Date(end - DAY_MS);
+  mark.setMinutes(0, 0, 0);
+  for (let hour = 0; hour < 25; hour += 1) {
+    mark.setHours(mark.getHours() + 1);
+    const at = place(mark.getTime());
+    if (mark.getHours() % 4 || at < 2 || at > 96) continue;
+    const node = el("span", "mark", mark.toLocaleTimeString([], { hour: "numeric" }));
+    node.style.left = `${at}%`;
+    marks.push(node);
+  }
+  const lanes = hosts.flatMap((host) =>
+    [["GPU", true], ["CPU", false]].map(([kind, model]) => {
+      const mine = runs.filter((run) => run.host === host && Boolean(run.model) === model);
+      const recent = mine.filter((run) => !run.ended_at || place(new Date(run.ended_at).getTime()) > 0);
+      return el("div", "lane", el("span", "label", `${host} ${kind}`), el("div", "track", ...recent.map(block)));
+    }),
+  );
+  return el("div", "panel", el("div", "lane", el("span", ""), el("div", "marks", ...marks)), ...lanes);
+}
+
+/* What a job asks for, in a few characters. A waiting model job asks per machine: the first known one is shown. */
+function askWords(ask) {
+  if ("cpus" in ask) return ask.cpus === null ? DASH : `${ask.cpus} CPU, ${ask.mem_gib} GiB`;
+  const size = Object.values(ask).map((there) => there.vram_gib).find((one) => typeof one === "number");
+  return size === undefined ? DASH : `${size} GiB GPU`;
+}
+
+function jobTable(title, jobs, headings, rows) {
+  const body = known(jobs) ? table(headings, rows) : el("p", "doubtful", `not known (${note(null, jobs)})`);
+  return [el("h2", "", title), el("div", "panel", body)];
+}
+
+/* The first screen: each machine's card, then its processor and memory, then what ran and what waits. */
+function glance(snapshot, jobs) {
+  const find = (id) => snapshot.bands.find((band) => band.id === id);
+  const [gpu, cpu, outside] = [find("gpu"), find("cpu"), find("outside")];
+  const all = (pick) => [gpu, cpu].flatMap(pick);
+  const now = snapshot.at;
+  const running = all((band) => band.hosts.flatMap((host) => host.running));
+  const waiting = all((band) => band.waiting).sort((a, b) => new Date(a.ready_since) - new Date(b.ready_since));
+  const stuck = all((band) => band.other).filter((job) => job.status === "blocked" || job.status === "failed");
+  const name = (job) => el("span", "", dot(job), el("strong", "", job.ref));
+  const kind = (job) => job.model || "CPU job";
+  const groups = (host) => (outside.hosts.find((one) => one.host === host) || { groups: [] }).groups;
+  const parts = [
+    el("h2", "", "GPU"),
+    el("div", "cards", ...gpu.hosts.map((host) => gpuPanel(host, now))),
+    el("h2", "", "CPU and memory"),
+    el("div", "cards", ...cpu.hosts.map((host) => cpuPanel(host, groups(host.host), jobs, now))),
+  ];
+  if (waiting.length || !known(jobs)) {
+    const rows = waiting.map((job, index) => [
+      `${index + 1}`,
+      name(job),
+      kind(job),
+      askWords(job.ask),
+      span(minutes(job.ready_since, now)),
+    ]);
+    const title = known(jobs) ? `Queue (${waiting.length} waiting, longest first)` : "Queue";
+    parts.push(...jobTable(title, jobs, ["No.", "Job", "Runs", "Asks for", "Waiting"], rows));
+  }
+  if (stuck.length && known(jobs)) {
+    const rows = stuck.map((job) => [name(job), kind(job), el("span", "pill bad", job.status)]);
+    parts.push(...jobTable(`Stuck (${stuck.length})`, jobs, ["Job", "Runs", "State"], rows));
+  }
   if (known(jobs)) {
-    for (const status of ["blocked", "failed"]) {
-      const stuck = other.filter((job) => job.status === status);
-      if (stuck.length) stats.push(stat(jobsWord(stuck.length, status), stuck.length, why));
-      if (stuck.length) lines.push(named(`${status[0].toUpperCase()}${status.slice(1)}`, stuck));
-    }
-    if (running.length) lines.unshift(named("Running", running));
-    if (waiting.length) lines.push(named("Waiting longest", waiting));
-    const minutes = waiting.length ? Math.floor((new Date(snapshot.at) - new Date(waiting[0].ready_since)) / 60000) : -1;
-    if (minutes >= 0) stats.push(stat("Longest job wait", span(minutes), why));
+    const runs = [...running, ...snapshot.recent];
+    parts.push(el("h2", "", "Timeline, last 24 hours"), timeline(snapshot.hosts, runs, now));
   }
-  stats.push(requestsStat(snapshot.bands.flatMap((band) => (band.id === "gpu" ? band.hosts : []))));
-  if (!warnings.length) stats.push(stat("Warnings", 0));
-  const hostsOf = (id) => (snapshot.bands.find((band) => band.id === id) || { hosts: [] }).hosts;
-  const machines = (snapshot.bands.find((band) => band.hosts.some((host) => host.machine)) || { hosts: [] }).hosts;
-  for (const host of machines) {
-    const same = (one) => one.host === host.host;
-    lines.push(pastoreLine(host.host, hostsOf("gpu").find(same), hostsOf("cpu").find(same), jobs), machineLine(host));
-  }
-  return [el("div", "stats", ...stats), ...lines];
+  const counts = [[running, "running"], [waiting, "waiting"], [stuck, "stuck"]]
+    .filter(([list, words]) => list.length || words !== "stuck")
+    .map(([list, words]) => `${list.length} ${words}`);
+  return [parts, known(jobs) ? counts.join(" \u00b7 ") : "jobs not known"];
+}
+
+function statePill(dispatcher) {
+  if (dispatcher.up === null) return el("span", "pill", "scheduler not known");
+  return dispatcher.up ? el("span", "pill good", "scheduler on") : el("span", "pill bad", "scheduler stopped");
+}
+
+function hidePanels() {
+  for (const one of document.querySelectorAll(".panel")) one.hidden = hidden.has(one.dataset.host);
+}
+
+/* One tick box per machine, kept between refreshes so that the keyboard's place is not lost. */
+function machineToggles(names) {
+  const box = document.getElementById("machines");
+  if (box.textContent === names.join("")) return;
+  const toggle = (name) => {
+    const tick = el("input", "");
+    tick.type = "checkbox";
+    tick.checked = !hidden.has(name);
+    tick.addEventListener("change", () => {
+      if (tick.checked) hidden.delete(name);
+      else hidden.add(name);
+      try {
+        localStorage.setItem(HIDDEN, JSON.stringify([...hidden]));
+      } catch {}
+      hidePanels();
+    });
+    return el("label", "", tick, name);
+  };
+  box.replaceChildren(...names.map(toggle));
 }
 
 /* Builds everything before it replaces anything, so a snapshot it cannot draw leaves the last drawing in place. */
@@ -600,7 +787,7 @@ function draw(snapshot) {
   const foot = footer(snapshot, jobs);
   const warnings = snapshot.warnings || [];
   const strip = warningStrip(warnings);
-  const stats = summary(snapshot, jobs, warnings);
+  const [first, counts] = glance(snapshot, jobs);
   document.getElementById("bands").replaceChildren(...bands);
   document.getElementById("footer").replaceChildren(foot);
   const said = JSON.stringify(warnings);
@@ -610,12 +797,15 @@ function draw(snapshot) {
     document.getElementById("warnings").hidden = !warnings.length;
   }
   tidyNotices();
-  document.getElementById("summary").replaceChildren(...stats);
+  document.getElementById("summary").replaceChildren(...first);
+  document.getElementById("state").replaceChildren(statePill(snapshot.dispatcher));
+  document.getElementById("counts").textContent = counts;
+  machineToggles(snapshot.hosts);
+  hidePanels();
   document.getElementById("summary").hidden = false;
   document.getElementById("sample").hidden = !snapshot.sample;
   showScheduler(snapshot.dispatcher);
-  document.getElementById("asof").textContent =
-    `Data from ${when(snapshot.at, true)}, ${warnings.length ? "" : "no warnings, "}view only, refreshed every ${POLL_MS / 1000} seconds.`;
+  document.getElementById("asof").textContent = `Updated ${when(snapshot.at, true)}`;
 }
 
 function showScheduler(dispatcher) {
@@ -705,6 +895,8 @@ STYLE = """@font-face {
   --accent: #c8a96e;
   --red: #a8321f;
   --machine: #72726d;
+  --card: #ffffff;
+  --amber: #b9770e;
   --serif: "DM Serif Display", Georgia, serif;
 }
 @media (prefers-color-scheme: dark) {
@@ -717,21 +909,22 @@ STYLE = """@font-face {
     --forest: #8fb89d;
     --red: #ff8a78;
     --machine: #969992;
+    --card: #1f221f;
+    --amber: #e0a63c;
   }
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 body {
-  margin: 0 auto;
+  margin: 0;
   padding: 0 2.5rem 3.5rem;
-  max-width: 100rem;
   background: var(--bg);
   color: var(--text);
   font: 0.9375rem/1.5 "Libre Franklin", "Franklin Gothic Book", Arial, sans-serif;
 }
 b, strong, h1, h3, th { font-weight: 600; }
 p { margin: 0.25rem 0; }
-h4, th, dt, td::before, .stat .label, .line .label, #warnings h2 {
+h2, h4, th, dt, td::before {
   font-size: 0.71875rem;
   font-weight: 600;
   letter-spacing: 0.11em;
@@ -746,20 +939,76 @@ header {
   padding: 1.125rem 0;
   border-bottom: 1px solid var(--line);
 }
-h1 { font-size: 1.25rem; margin: 0; }
-h1 em, .sample { font-family: var(--serif); font-style: italic; font-weight: 400; color: var(--forest); }
-#asof { margin: 0 0 0 auto; font-size: 0.8125rem; color: var(--muted); }
-#summary { margin-top: 1.5rem; padding: 0.625rem 0; border-top: 2px solid var(--text); border-bottom: 1px solid var(--line); }
-.stats { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.375rem 2.5rem; margin-bottom: 0.375rem; }
-.line { margin: 0.125rem 0; overflow-wrap: anywhere; }
-.line .label { display: inline-block; min-width: 13.5rem; margin-right: 0.75rem; }
-.stat { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 0 0.5rem; }
-.stat b { font: 400 1.75rem/1.1 var(--serif); font-variant-numeric: tabular-nums; }
+h1 { font: 400 1.625rem/1.2 var(--serif); margin: 0; }
+.sample { font-family: var(--serif); font-style: italic; font-weight: 400; color: var(--forest); }
+#asof { margin: 0; font-size: 0.8125rem; color: var(--muted); }
+#state, #counts { margin: 0; }
+#machines { display: flex; flex-wrap: wrap; gap: 0.25rem 1rem; margin-left: auto; }
+#machines label { cursor: pointer; }
+#machines input { margin: 0 0.375rem 0 0; accent-color: var(--forest); }
+.pill { padding: 0.125rem 0.625rem; border: 1px solid var(--muted); border-radius: 1rem; font-size: 0.8125rem; color: var(--muted); }
+.pill.good { border-color: var(--forest); color: var(--forest); }
+.pill.bad { border-color: var(--red); color: var(--red); }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(24rem, 100%), 1fr)); gap: 0.75rem; }
+.panel {
+  display: grid;
+  gap: 0.75rem;
+  align-content: start;
+  min-width: 0;
+  padding: 0.875rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  background: var(--card);
+}
+.panel p { margin: 0; }
+.panel h3 { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 1rem; margin: 0; padding: 0; border: 0; font-size: 1rem; }
+.panel h3 .note { font-weight: 400; }
+.panel th:first-child, .panel td:first-child { min-width: 3.5rem; }
+.panel table tr:last-child td { border-bottom: 0; }
+.pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(11rem, 100%), 1fr)); gap: 0.75rem 1.5rem; }
+.panel td, .panel th { padding-top: 0.1875rem; padding-bottom: 0.1875rem; }
+.label { font-size: 0.8125rem; color: var(--muted); }
+.big { color: var(--muted); }
+.big b { font-size: 1.5rem; line-height: 1.3; color: var(--text); font-variant-numeric: tabular-nums; }
+.big .note { margin-left: 0.75rem; }
+.graph { display: flex; align-items: flex-end; gap: 1px; height: 2.5rem; border-bottom: 1px solid var(--line); }
+.graph i { flex: 1; background: var(--forest); opacity: 0.55; }
+.trio { display: grid; grid-template-columns: 1fr 1fr 2fr; gap: 0.5rem 1rem; }
+.chips { display: flex; flex-wrap: wrap; gap: 0.25rem; }
+.chip { padding: 0 0.5rem; border: 1px solid var(--line); border-radius: 0.375rem; background: var(--bg); font-size: 0.8125rem; overflow-wrap: anywhere; }
+.job { padding: 0.375rem 0.75rem; border: 1px solid var(--line); border-left: 4px solid var(--forest); border-radius: 0.375rem; overflow-wrap: anywhere; }
+.job.cpu { border-left-color: var(--accent); }
+.dot { display: inline-block; width: 0.5rem; height: 0.5rem; margin-right: 0.5rem; border-radius: 50%; background: var(--forest); }
+.dot.cpu { background: var(--accent); }
+.lane { display: grid; grid-template-columns: 8rem minmax(0, 1fr); gap: 0 0.75rem; align-items: center; }
+.track { position: relative; height: 1.5rem; border-radius: 0.25rem; background: var(--bg); overflow: hidden; }
+.block {
+  position: absolute;
+  top: 0;
+  height: 100%;
+  min-width: 4px;
+  padding: 0 0.375rem;
+  border-radius: 0.1875rem;
+  background: var(--forest);
+  color: var(--card);
+  font-size: 0.75rem;
+  line-height: 1.5rem;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.block:empty { padding: 0; }
+.block.cpu { background: var(--accent); color: #1c1c1c; }
+.block.broken { background: var(--red); }
+.block.live { border-right: 3px solid var(--text); }
+.marks { position: relative; height: 1rem; font-size: 0.75rem; color: var(--muted); }
+.mark { position: absolute; transform: translateX(-50%); white-space: nowrap; }
+details { margin-top: 1.5rem; border-top: 1px solid var(--line); }
+summary { padding: 0.75rem 0; color: var(--muted); font-weight: 600; cursor: pointer; }
 #scheduler, #key { margin: 0.625rem 0 0; font-size: 0.8125rem; color: var(--muted); }
 #key { display: flex; flex-wrap: wrap; gap: 0.25rem 1.75rem; }
 .swatch { display: inline-block; width: 1.5rem; height: 0.625rem; margin-right: 0.5rem; }
 .band, footer { margin-top: 2.25rem; padding-top: 0.75rem; border-top: 2px solid var(--text); }
-h2 { font: 400 1.625rem/1.2 var(--serif); margin: 0 0 0.75rem; }
+h2 { margin: 1.25rem 0 0.5rem; }
 h3 { font-size: 1.125rem; margin: 0 0 0.5rem; padding-bottom: 0.375rem; border-bottom: 1px solid var(--line); }
 h4 { margin: 1.25rem 0 0.125rem; }
 .hosts {
@@ -780,8 +1029,8 @@ h4 { margin: 1.25rem 0 0.125rem; }
 @media (max-width: 40rem) {
   body { padding: 0 1.125rem 2.5rem; }
   header { padding: 0.875rem 0; }
-  .line .label { display: block; }
-  #asof { margin-left: 0; }
+  #machines { margin-left: 0; }
+  .lane { grid-template-columns: 1fr; }
   .meter { grid-template-columns: 1fr auto; gap: 0.125rem 0.75rem; }
   .meter .bar { grid-column: 1 / -1; grid-row: 2; }
   .meter .more { grid-column: 1 / -1; grid-row: 3; }
@@ -789,7 +1038,10 @@ h4 { margin: 1.25rem 0 0.125rem; }
 .bar { height: 0.625rem; background: var(--track); border-radius: 2px; overflow: hidden; }
 .bar.unread { height: 0; background: none; border-top: 1px dashed var(--muted); }
 .fill { --ink: var(--forest); height: 100%; border-radius: 0 2px 2px 0; background: var(--ink); }
+.swatch.fill { height: 0.75rem; vertical-align: -0.0625rem; }
 .fill.machine { --ink: var(--machine); }
+.fill.high { --ink: var(--amber); }
+.fill.full { --ink: var(--red); }
 .fill.over { --ink: var(--red); }
 .fill.ask {
   background: repeating-linear-gradient(135deg, var(--ink) 0 2px, transparent 2px 6px);
@@ -824,14 +1076,14 @@ dd { margin: 0; overflow-wrap: anywhere; }
 #notices { position: sticky; top: 0; z-index: 1; max-height: 30vh; overflow-y: auto; background: var(--bg); }
 #notices:focus-visible { outline: 2px solid var(--forest); outline-offset: -2px; }
 #warnings { box-shadow: 0 1px 0 var(--line); }
-#warnings h2 { margin: 0; font-family: inherit; line-height: 1.5; }
+#warnings h2 { margin: 0; font-size: 0.9375rem; letter-spacing: 0; text-transform: none; color: var(--red); }
 #warnings ul { list-style: none; margin: 0.125rem 0 0; padding: 0; font-weight: 400; overflow-wrap: anywhere; }
 #warnings li { margin: 0.125rem 0; }
 .sample { font-size: 1.25rem; }
 @media (max-width: 40rem) {
-  thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-  tr { display: block; padding: 0.375rem 0; border-bottom: 1px solid var(--line); }
-  td { display: grid; grid-template-columns: 9.5rem minmax(0, 1fr); gap: 0 0.75rem; align-items: baseline; padding: 0.0625rem 0; border: 0; }
-  td::before { content: attr(data-label); }
+  table:not(.compact) thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  table:not(.compact) tr { display: block; padding: 0.375rem 0; border-bottom: 1px solid var(--line); }
+  table:not(.compact) td { display: grid; grid-template-columns: 9.5rem minmax(0, 1fr); gap: 0 0.75rem; align-items: baseline; padding: 0.0625rem 0; border: 0; }
+  table:not(.compact) td::before { content: attr(data-label); }
 }
 """

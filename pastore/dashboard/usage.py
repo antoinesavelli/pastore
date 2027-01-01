@@ -1,4 +1,4 @@
-"""The arithmetic of a machine's use, shared by the two machines' readers: CPUs busy between two readings, and the graphics memory in nvidia-smi's lines.
+"""The arithmetic of a machine's use, shared by the two machines' readers: CPUs busy between two readings, and the graphics cards' figures in nvidia-smi's lines.
 
 Depends on: stdlib only; pure code, no I/O and no clock.
 """
@@ -11,7 +11,8 @@ from datetime import datetime, timedelta
 RATE_SPAN = timedelta(seconds=60)  # further apart, an old average would read as the use now
 MIB = 1024**2
 TICK_FIELDS = 8  # user nice system idle iowait irq softirq steal; guest time is already in user
-CARD = re.compile(r"\s*([0-9]{1,12})\s*,\s*([0-9]{1,12})\s*")
+NUMBER = re.compile(r"[0-9]{1,12}(?:\.[0-9]{1,6})?")
+CARD_FIELDS = 5  # memory used and total (MiB), load (%), temperature (C), power (W)
 
 
 @dataclass(frozen=True)
@@ -37,10 +38,24 @@ def busy_cpus(last: Ticks | None, now: Ticks) -> float | None:
     return min(max(share, 0.0), 1.0) * now.cpus  # the kernel's I/O wait counter can step back
 
 
-def card_memory(lines: Iterable[str]) -> tuple[int | None, int | None]:
-    """All cards' used and total bytes from `used, total` lines in MiB, or two None when a line says anything else."""
-    rows = [CARD.fullmatch(line) for line in lines]
-    found = [row for row in rows if row is not None]
-    if not found or len(found) != len(rows):
-        return None, None
-    return sum(int(row[1]) for row in found) * MIB, sum(int(row[2]) for row in found) * MIB
+Cards = tuple[int | None, int | None, float | None, float | None, float | None]
+NO_CARDS: Cards = (None, None, None, None, None)
+
+
+def cards_of(lines: Iterable[str]) -> Cards:
+    """All cards' used and total bytes, highest load and temperature, and summed watts; a figure one card lacks is None."""
+    rows = [[cell.strip() for cell in line.split(",")] for line in lines]
+    if not rows or any(len(row) != CARD_FIELDS for row in rows):
+        return NO_CARDS
+    used, total, load, temp, watts = (
+        [float(cell) for cell in cells] if all(map(NUMBER.fullmatch, cells)) else None
+        for cells in zip(*rows, strict=True)
+    )
+    both = used is not None and total is not None
+    return (
+        int(sum(used) * MIB) if both and used else None,
+        int(sum(total) * MIB) if both and total else None,
+        max(load) if load else None,
+        max(temp) if temp else None,
+        sum(watts) if watts else None,
+    )

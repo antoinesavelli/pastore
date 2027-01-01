@@ -186,7 +186,10 @@
      "mem_used_bytes": 44023414784,
      "mem_total_bytes": 64424509440,
      "vram_used_bytes": 21045339750,
-     "vram_total_bytes": 25769803776
+     "vram_total_bytes": 25769803776,
+     "gpu_load": 88.0,
+     "gpu_temp_c": 71.0,
+     "gpu_watts": 402.5
     }
    },
    "executor": {
@@ -198,7 +201,10 @@
      "mem_used_bytes": 7516192768,
      "mem_total_bytes": 34359738368,
      "vram_used_bytes": 1717986918,
-     "vram_total_bytes": 8589934592
+     "vram_total_bytes": 8589934592,
+     "gpu_load": 12.0,
+     "gpu_temp_c": 48.0,
+     "gpu_watts": 31.0
     }
    }
   },
@@ -310,6 +316,9 @@
        "mem_total_gib": 60.0,
        "vram_used_gib": 19.6,
        "vram_total_gib": 24.0,
+       "gpu_load": 88.0,
+       "gpu_temp_c": 71.0,
+       "gpu_watts": 402.5,
        "state": "current",
        "read_at": "2026-01-15T11:59:57+00:00",
        "reason": ""
@@ -382,6 +391,9 @@
        "mem_total_gib": 32.0,
        "vram_used_gib": 1.6,
        "vram_total_gib": 8.0,
+       "gpu_load": 12.0,
+       "gpu_temp_c": 48.0,
+       "gpu_watts": 31.0,
        "state": "current",
        "read_at": "2026-01-15T11:59:57+00:00",
        "reason": ""
@@ -464,6 +476,9 @@
        "mem_total_gib": 60.0,
        "vram_used_gib": 19.6,
        "vram_total_gib": 24.0,
+       "gpu_load": 88.0,
+       "gpu_temp_c": 71.0,
+       "gpu_watts": 402.5,
        "state": "current",
        "read_at": "2026-01-15T11:59:57+00:00",
        "reason": ""
@@ -514,6 +529,9 @@
        "mem_total_gib": 32.0,
        "vram_used_gib": 1.6,
        "vram_total_gib": 8.0,
+       "gpu_load": 12.0,
+       "gpu_temp_c": 48.0,
+       "gpu_watts": 31.0,
        "state": "current",
        "read_at": "2026-01-15T11:59:57+00:00",
        "reason": ""
