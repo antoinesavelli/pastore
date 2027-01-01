@@ -164,13 +164,33 @@ def test_a_hosts_share_for_jobs_is_both_fields_or_neither() -> None:
         parse_policy(policy_text(", job_cpus: 1.5, job_mem_gib: 16"))
 
 
-def test_a_share_for_jobs_on_another_host_is_refused() -> None:
-    """Only the workstation's share is read (R36), so one written elsewhere would be silently unused."""
+def test_a_share_for_jobs_on_another_host_comes_with_the_ssh_alias_of_its_job_runner() -> None:
+    """R37 (it was a policy error before D-073, when only the workstation's share was read): all three fields or none, so no share is written and left unused."""
     other = '\n  executor: {url: "http://10.0.0.2:11434", vram_gib: 8.0, max_models: 1, parallel: 1, context: 4096SHARE}'
     text = policy_text().replace("\nsources:", other + "\nsources:")
-    assert "executor" in parse_policy(text.replace("SHARE", "")).hosts
-    with pytest.raises(PolicyError, match="a share for jobs is read on 'workstation' only"):
+    assert parse_policy(text.replace("SHARE", "")).hosts["executor"].job_cpus == 0
+    with pytest.raises(PolicyError, match="host 'executor': missing key 'job_ssh'"):
         parse_policy(text.replace("SHARE", ", job_cpus: 2, job_mem_gib: 4"))
+    with pytest.raises(PolicyError, match="missing key 'job_cpus'.*missing key 'job_mem_gib'"):
+        parse_policy(text.replace("SHARE", ', job_ssh: "second-host-jobs"'))
+    full = text.replace("SHARE", ', job_cpus: 2, job_mem_gib: 4, job_ssh: "second-host-jobs"')
+    policy = parse_policy(full)
+    host = policy.hosts["executor"]
+    assert (host.job_cpus, host.job_mem_gib, host.job_ssh) == (2, 4, "second-host-jobs")
+    assert parse_policy(render_policy(policy)) == policy
+    assert 'job_cpus: 2, job_mem_gib: 4, job_ssh: "second-host-jobs"}' in render_policy(policy)
+
+
+@pytest.mark.parametrize("alias", ["-oProxyCommand=x", "a b", "", "a;b", "x" * 65, "h/../x"])
+def test_an_ssh_alias_that_could_be_read_as_an_option_or_a_command_is_refused(alias: str) -> None:
+    other = f'\n  executor: {{url: "http://10.0.0.2:11434", vram_gib: 8.0, max_models: 1, parallel: 1, context: 4096, job_cpus: 2, job_mem_gib: 4, job_ssh: "{alias}"}}'
+    with pytest.raises(PolicyError, match="job_ssh must be an ssh Host alias"):
+        parse_policy(policy_text().replace("\nsources:", other + "\nsources:"))
+
+
+def test_the_workstation_takes_no_ssh_alias() -> None:
+    with pytest.raises(PolicyError, match="host 'workstation': unknown key 'job_ssh'"):
+        parse_policy(policy_text(', job_cpus: 8, job_mem_gib: 16, job_ssh: "x"'))
 
 
 def test_a_cpu_job_is_listed_by_its_task_alone_and_survives_a_rewrite() -> None:

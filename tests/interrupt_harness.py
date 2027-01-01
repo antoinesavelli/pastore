@@ -247,6 +247,7 @@ def main(argv: Sequence[str]) -> int:
         host=host,
         run_in=run_in,
         start=_start,
+        start_away=_start,  # R37: no host of the harness policy has a share for jobs, so never called
         base_env={"PATH": "/usr/bin:/bin", "HOME": config.home},
         ollama_url=config.ollama_url,
         http_json=_http_json,
