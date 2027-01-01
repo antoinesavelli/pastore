@@ -9,12 +9,13 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, TextIO
@@ -38,6 +39,13 @@ PRELUDE = (
     "unset XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS; src=$1; shift; "
     'if [ -f "$src/uv.lock" ]; then (cd "$src" && uv sync --frozen) >&2 || exit 125; fi; '
     'exec "$@"'
+)
+# What systemd runs as the service ends, `$1` being the run's folder. ExecStop: a stop that finds the job's own process
+# still there notes why (`success` unless a limit asked for it). ExecStopPost: how the service ended, written once
+# nothing of it is left running.
+ON_STOP = '[ -z "$MAINPID" ] || echo "$SERVICE_RESULT" > "$1/cut"'
+ON_END = (
+    'echo "$SERVICE_RESULT $EXIT_CODE $EXIT_STATUS" > "$1/end.part" && mv "$1/end.part" "$1/end"'
 )
 
 
@@ -114,6 +122,28 @@ def _forget_old_marks() -> None:
             continue  # another clean deleted it first
 
 
+def _own(path: Path) -> None:
+    """Let this user read a file, or read and change a folder, that a job's own modes forbid; a link is left alone."""
+    with suppress(OSError):
+        mode, need = path.lstat().st_mode, 0o700 if path.is_dir() else 0o400
+        if not path.is_symlink() and mode & need != need:
+            path.chmod(mode & 0o7777 | need)
+
+
+def _open_up(folder: Path) -> None:
+    """Undo, in all of a folder, what a job's own modes forbid this user; top down, as a closed folder cannot be listed."""
+    _own(folder)
+    for top, folders, files in os.walk(folder):
+        for name in folders + files:
+            _own(Path(top, name))
+
+
+def _delete(folder: Path) -> None:
+    """Delete a folder a job may have left read-only parts in; what cannot be deleted stays."""
+    _open_up(folder)
+    shutil.rmtree(folder, ignore_errors=True)
+
+
 def limits_hold() -> bool:
     """Whether the user's systemd here can limit CPU and memory at all: without the controller it drops the limit and says nothing."""
     uid = os.getuid()
@@ -134,43 +164,55 @@ def _shown(unit: str, properties: str) -> dict[str, str]:
 
 
 def slice_holds() -> bool:
-    """Whether the slice of all jobs is the installed one, loaded from its file with a memory limit: for a slice it has no file for, systemd makes one with no limit and says nothing."""
-    seen = _shown(SLICE, "LoadState,FragmentPath,MemoryMax")
+    """Whether the slice of all jobs is the installed one, loaded from its file with a CPU and a memory limit: for a slice it has no file for, systemd makes one with no limit and says nothing."""
+    seen = _shown(SLICE, "LoadState,FragmentPath,MemoryMax,CPUQuotaPerSecUSec")
     loaded = seen.get("LoadState") == "loaded" and bool(seen.get("FragmentPath"))
-    return loaded and seen.get("MemoryMax", "").isdecimal()
+    capped = seen.get("CPUQuotaPerSecUSec", "") not in ("", "infinity")
+    return loaded and capped and seen.get("MemoryMax", "").isdecimal()
 
 
-def _state(run_id: str) -> dict[str, str]:
-    return _shown(_unit(run_id), "ActiveState,SubState,Result,ExecMainCode,ExecMainStatus")
+def _state(run_id: str) -> str:
+    """systemd's ActiveState for the run's service; empty when it cannot be asked."""
+    return _shown(_unit(run_id), "ActiveState").get("ActiveState", "")
 
 
-def _going(seen: dict[str, str]) -> bool:
+def _going(state: str) -> bool:
     """Whether the run's service may still be going: systemd says so, or could not be asked."""
-    return not seen or seen.get("ActiveState") in RUNNING
+    return not state or state in RUNNING
+
+
+def _how_it_ended(folder: Path) -> str:
+    """The run's line from what systemd wrote as its service ended; empty while there is nothing. A service something else stopped (a shutdown of this host) did not end by itself, whatever code the job gave: it is lost."""
+    try:
+        result, how, status = (folder / "end").read_text().split()
+        cut = (folder / "cut").read_text().strip() if (folder / "cut").exists() else ""
+    except (OSError, ValueError):
+        return ""
+    if cut == "success":
+        return "state=lost"
+    if how != "exited":  # a signal, by its name
+        return f"state=exited code={128 + getattr(signal, f'SIG{status}', 0)} result={result}"
+    if result == "timeout" and not cut:
+        result = "success"  # the job had ended: only what it left running had to be killed
+    return f"state=exited code={status} result={result}"
 
 
 def describe(run_id: str) -> str:
-    """One line on a run: none, starting, running, stopped (and its service ended), exited with its code and systemd's result, lost (its service is gone, as after a reboot) or unknown."""
+    """One line on a run: none, starting, running, stopped (and its service ended), exited with its code and systemd's result, lost (its service is gone and wrote no end, or something else stopped it, as a reboot does) or unknown."""
     folder = _folder(run_id)
     if not folder.is_dir():
         return "state=none"
     stopped = (folder / "stopped").exists()
     if not (folder / "started").exists():
         return "state=stopped" if stopped else "state=starting"
-    seen = _state(run_id)
-    if stopped and not _going(seen):
+    state = _state(run_id)  # read first: a service seen ended has written how
+    if stopped and not _going(state):
         return "state=stopped"
-    active = seen.get("ActiveState")
-    if active == "failed" or (active, seen.get("SubState")) == ("active", "exited"):
-        status = seen.get("ExecMainStatus", "")
-        code = int(status) if status.isdecimal() else 1
-        code += (
-            0 if seen.get("ExecMainCode") == "1" else 128
-        )  # 1 is an exit, anything else a signal
-        return f"state=exited code={code} result={seen.get('Result') or 'none'}"
-    if active in RUNNING:
+    if ended := _how_it_ended(folder):
+        return ended
+    if state in RUNNING:
         return "state=running"
-    return "state=lost" if active == "inactive" else "state=unknown"
+    return "state=lost" if state in ("inactive", "failed") else "state=unknown"
 
 
 @dataclass(frozen=True)
@@ -229,8 +271,17 @@ def _unpack(source: BinaryIO, into: Path) -> Job:
     return _checked(raw, into)
 
 
+def _hook(script: str, folder: Path) -> str:
+    """A command line for a service property: sh runs `script` with the run's folder as `$1`; systemd takes the quotes off and leaves each `$` to sh."""
+    quoted = [
+        '"' + word.replace("\\", "\\\\").replace('"', '\\"').replace("$", "$$") + '"'
+        for word in (script, str(folder))
+    ]
+    return f"/bin/sh -c {quoted[0]} sh {quoted[1]}"
+
+
 def unit_argv(run_id: str, folder: Path, job: Job) -> list[str]:
-    """The transient user service of one run: in the slice, under its own CPU and memory limits with no swap, at the lowest CPU priority, ended by systemd past its time limit, and kept after its end so its exit can be read."""
+    """The transient user service of one run: in the slice, under its own CPU and memory limits with no swap, at the lowest CPU priority, ended by systemd past its time limit. Once the job's own process ends, systemd kills what it left running and then writes how it ended into the run's folder. The job's words reach it as they were sent, `$` included."""
     src = folder / "src"
     env = {
         "PATH": f"{Path.home()}/.local/bin:/usr/local/bin:/usr/bin:/bin",
@@ -249,6 +300,8 @@ def unit_argv(run_id: str, folder: Path, job: Job) -> list[str]:
         f"TimeoutStopSec={STOP_WAIT_S}",
         f"StandardOutput=file:{folder / 'stdout.log'}",
         f"StandardError=file:{folder / 'stderr.log'}",
+        f"ExecStop={_hook(ON_STOP, folder)}",
+        f"ExecStopPost={_hook(ON_END, folder)}",
     ]
     return [
         "systemd-run",
@@ -256,7 +309,7 @@ def unit_argv(run_id: str, folder: Path, job: Job) -> list[str]:
         "--quiet",
         f"--unit={_unit(run_id)}",
         f"--slice={SLICE}",
-        "--remain-after-exit",
+        "--expand-environment=no",
         f"--working-directory={src / job.cwd}",
         *(word for item in properties for word in ("-p", item)),
         *(f"--setenv={name}={value}" for name, value in env.items()),
@@ -297,10 +350,13 @@ def start(run_id: str, source: BinaryIO, out: TextIO) -> int:
             shutil.rmtree(incoming, ignore_errors=True)
         elif not slice_holds():
             shutil.rmtree(incoming, ignore_errors=True)
-            print(f"refused: {SLICE} is not installed here with a memory limit", file=sys.stderr)
+            print(
+                f"refused: {SLICE} is not installed here with a CPU and a memory limit",
+                file=sys.stderr,
+            )
             return NO_LIMITS
         else:
-            shutil.rmtree(folder, ignore_errors=True)  # what a start that died half way left
+            _delete(folder)  # what a start that died half way left
             (folder / "out").mkdir(parents=True)
             incoming.rename(folder / "src")
             (folder / "started").touch()
@@ -308,7 +364,11 @@ def start(run_id: str, source: BinaryIO, out: TextIO) -> int:
                 unit_argv(run_id, folder, job), capture_output=True, text=True, check=False
             )
             if ran.returncode != 0:
-                shutil.rmtree(folder, ignore_errors=True)
+                # The service may have started all the same: the folder goes only once it is known not to run.
+                _systemctl("stop", _unit(run_id))
+                if not _going(_state(run_id)):
+                    _systemctl("reset-failed", _unit(run_id))
+                    _delete(folder)
                 print(f"refused: systemd-run: {ran.stderr.strip()}", file=sys.stderr)
                 return NOT_STARTED
     print(describe(run_id), file=out)
@@ -331,16 +391,12 @@ def stop(run_id: str, out: TextIO) -> int:
 
 
 def fetch(run_id: str, sink: BinaryIO) -> int:
-    """Write the run's `out` folder and its two logs as one tar stream, first killing what an ended job left running."""
+    """Write the run's `out` folder and its two logs as one tar stream."""
     folder = _folder(run_id)
     if not (folder / "out").is_dir():
         print("refused: no such run", file=sys.stderr)
         return NO_RUN
-    seen = _state(run_id)
-    if (seen.get("ActiveState"), seen.get("SubState")) == ("active", "exited"):
-        # Its main process ended, but a service kept after its exit keeps what that process left running, with
-        # no time limit: kill it, so nothing writes the result while it is read (as on the workstation, R36).
-        _systemctl("kill", _unit(run_id), "--signal=SIGKILL")
+    _open_up(folder / "out")
     with tarfile.open(fileobj=sink, mode="w|") as bundle:
         bundle.add(folder / "out", arcname="out")
         for name in ("stdout.log", "stderr.log"):
@@ -357,7 +413,7 @@ def clean(run_id: str, out: TextIO) -> int:
         # Nothing was deleted, whatever a second look at the service says.
         return _answer(run_id, out) or NOT_STOPPED
     _systemctl("reset-failed", _unit(run_id))
-    shutil.rmtree(folder, ignore_errors=True)
+    _delete(folder)
     for stale in (_base() / "incoming").glob(f"{run_id}.*"):
         shutil.rmtree(stale, ignore_errors=True)
     _forget_old_marks()

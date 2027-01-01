@@ -199,3 +199,14 @@ def test_a_call_out_of_time_is_a_link_that_is_down(
     monkeypatch.setattr(remote, "CALL_TIMEOUT_S", 0.2)
     assert remote.link(ALIAS)(["status"], None, None) == (124, "")
     assert 124 in remote.LINK_DOWN and 255 in remote.LINK_DOWN
+
+
+def test_an_ssh_killed_by_a_signal_is_a_link_that_is_down(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Otherwise one killed ssh during a fetch would be read as the host's refusal, and the finished result deleted."""
+    killed = tmp_path / "ssh"
+    killed.write_text("#!/bin/sh\nkill -9 $$\n")
+    killed.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert remote.link(ALIAS)(["status"], None, None) == (255, "")

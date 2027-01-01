@@ -76,7 +76,9 @@ def link(alias: str) -> Call:
             )
         except subprocess.TimeoutExpired:
             return 124, ""
-        return done.returncode, (done.stdout or b"").decode("utf-8", "replace")
+        # An ssh killed by a signal (a negative code) is a call that did not get through.
+        code = done.returncode if done.returncode >= 0 else LINK_DOWN[0]
+        return code, (done.stdout or b"").decode("utf-8", "replace")
 
     return call
 

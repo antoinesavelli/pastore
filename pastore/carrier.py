@@ -25,7 +25,8 @@ END_FILE = "remote-end"
 JOB_MEMBER = ".pastore-job.json"
 FETCHED = ("job-stdout.log", "job-stderr.log")
 # The words in END_FILE that say the host, not the job, ended the run: it could not be reached (or a stop did not
-# stop the run there), the run was gone, or the host could not start it. After one of them the run may still be there.
+# stop the run there, or this machine could not pack the code or keep the result), the run was gone, or the host could
+# not start it. After one of them the run may still be there.
 HOST_LOST = ("unreachable", "lost", "host-refused")
 # The one answer to a start that is about what was sent, not about the host: the code or the job description.
 NOT_WHOLE = 65
@@ -213,6 +214,11 @@ def carry(
         if stopped:
             call(["clean", sent["run_id"]], None, None)
         word, code = "stopped" if stopped else "unreachable", 143
+    except (OSError, subprocess.SubprocessError) as exc:
+        # A failure of this machine (a full disk, say) while the code was packed or the result written is not the
+        # job's. Nothing is cleaned: the run may be there, which the dispatcher's next look settles.
+        print(f"pastore: {exc}", file=sys.stderr)
+        word, code = "unreachable", 1
     (folder / END_FILE).write_text(word, encoding="utf-8")
     return code
 

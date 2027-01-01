@@ -6,6 +6,7 @@ Depends on: tests.job_host_fakes (the script run as a child in a temporary HOME 
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tarfile
@@ -54,7 +55,7 @@ def test_invariant_a_job_on_a_second_host_runs_under_its_limits_in_the_jobs_slic
         "--quiet",
         f"--unit={UNIT}",
         "--slice=pastorejobs.slice",
-        "--remain-after-exit",
+        "--expand-environment=no",
         f"--working-directory={folder / 'src'}",
     ]
     assert "--scope" not in options  # a service: it outlives the ssh call that started it
@@ -70,6 +71,9 @@ def test_invariant_a_job_on_a_second_host_runs_under_its_limits_in_the_jobs_slic
         "TimeoutStopSec=10",
         f"StandardOutput=file:{folder / 'stdout.log'}",
         f"StandardError=file:{folder / 'stderr.log'}",
+        f'ExecStop=/bin/sh -c "[ -z \\"$$MAINPID\\" ] || echo \\"$$SERVICE_RESULT\\" > \\"$$1/cut\\"" sh "{folder}"',
+        'ExecStopPost=/bin/sh -c "echo \\"$$SERVICE_RESULT $$EXIT_CODE $$EXIT_STATUS\\" > \\"$$1/end.part\\"'
+        f' && mv \\"$$1/end.part\\" \\"$$1/end\\"" sh "{folder}"',
     ]
     assert command[:2] == ["/bin/sh", "-c"] and command[3:] == [
         "sh",
@@ -119,33 +123,60 @@ def test_status_names_one_run_or_lists_every_run_after_the_memory_available(tmp_
 
 
 @pytest.mark.parametrize(
-    ("shown", "line"),
+    ("end", "cut", "line"),
     [
-        (
-            {"ActiveState": "failed", "Result": "exit-code", "ExecMainCode": "1", "ExecMainStatus": "3"},
-            "state=exited code=3 result=exit-code",
-        ),
-        (
-            {"ActiveState": "failed", "Result": "oom-kill", "ExecMainCode": "2", "ExecMainStatus": "9"},
-            "state=exited code=137 result=oom-kill",
-        ),
-        (
-            {"ActiveState": "failed", "Result": "timeout", "ExecMainCode": "2", "ExecMainStatus": "15"},
-            "state=exited code=143 result=timeout",
-        ),
-        ({"ActiveState": "active", "SubState": "running"}, "state=running"),
-        ({"ActiveState": "deactivating", "SubState": "stop-sigterm"}, "state=running"),
-        ({"ActiveState": "odd"}, "state=unknown"),
-        ({}, "state=lost"),
+        ("success exited 0", "", "state=exited code=0 result=success"),
+        ("exit-code exited 3", "", "state=exited code=3 result=exit-code"),
+        ("oom-kill killed KILL", "oom-kill", "state=exited code=137 result=oom-kill"),
+        ("timeout killed TERM", "timeout", "state=exited code=143 result=timeout"),
+        ("timeout exited 0", "timeout", "state=exited code=0 result=timeout"),
+        ("signal killed KILL", "", "state=exited code=137 result=signal"),
+        # The job had ended; what it left running ignored SIGTERM and was killed.
+        ("timeout exited 0", "", "state=exited code=0 result=success"),
+        # Something else stopped it, a shutdown say: not an end of its own, whatever code it gave.
+        ("success exited 0", "success", "state=lost"),
+        ("success killed TERM", "success", "state=lost"),
+        ("timeout killed KILL", "success", "state=lost"),
+        ("success", "", "state=lost"),  # not what systemd was told to write
     ],
-)  # fmt: skip
-def test_status_reads_how_the_service_ended_from_systemd(
-    tmp_path: Path, shown: dict[str, str], line: str
+)
+def test_status_reads_how_the_service_ended_from_what_systemd_wrote(
+    tmp_path: Path, end: str, cut: str, line: str
 ) -> None:
-    """A signal's number is reported as a shell would (128 + n); a service systemd no longer has, as after a reboot, is lost."""
-    there = started(tmp_path)
-    there.show(RUN, **shown)
+    """Each pair was seen on a real systemd 255 (2027-01-01). A signal is reported as a shell would (128 + n)."""
+    there = started(tmp_path, FAKE_SYSTEMD_MODE="hold")
+    there.ended(RUN, end, cut)
     assert there.call(f"status {RUN}").stdout.decode() == line + "\n"
+
+
+@pytest.mark.parametrize(
+    ("active", "line"),
+    [
+        ("active", "state=running"),
+        ("deactivating", "state=running"),
+        ("odd", "state=unknown"),
+        ("failed", "state=lost"),  # it could not be set up, so nothing was run or written
+        (None, "state=lost"),
+    ],
+)
+def test_status_of_a_service_that_wrote_no_end_is_what_systemd_says(
+    tmp_path: Path, active: str | None, line: str
+) -> None:
+    there = started(tmp_path, FAKE_SYSTEMD_MODE="hold")
+    there.show(RUN, **({} if active is None else {"ActiveState": active}))
+    assert there.call(f"status {RUN}").stdout.decode() == line + "\n"
+
+
+def test_a_stop_notes_why_only_while_the_jobs_own_process_is_there(tmp_path: Path) -> None:
+    """The ExecStop line as systemd runs it: with a main process it writes the result so far, without one (the job ended by itself) nothing."""
+    there = started(tmp_path)
+    (argv,) = there.calls("systemd-run")
+    (line,) = [word.removeprefix("ExecStop=") for word in argv if word.startswith("ExecStop=")]
+    hook, cut = shlex.split(line.replace("$$", "$")), there.runs / RUN / "cut"
+    subprocess.run(hook, env={"SERVICE_RESULT": "success"}, check=True)
+    assert not cut.exists()
+    subprocess.run(hook, env={"SERVICE_RESULT": "timeout", "MAINPID": "9"}, check=True)
+    assert cut.read_text() == "timeout\n"
 
 
 def test_a_job_that_fails_is_reported_with_its_exit_code(tmp_path: Path) -> None:
@@ -183,19 +214,41 @@ def test_fetch_sends_the_out_folder_and_the_two_logs_and_nothing_else(tmp_path: 
     assert (missing.returncode, missing.stdout) == (66, b"")
 
 
-def test_fetch_kills_what_an_ended_job_left_running_before_it_reads_the_result(
+def test_what_a_job_closed_to_its_own_user_is_fetched_and_deleted_all_the_same(
     tmp_path: Path,
 ) -> None:
-    """A service kept after its exit keeps what its main process left running, with no time limit (seen on systemd 255): the fetch kills that first, so nothing writes the result while it is read. A service still running is not touched."""
-    kill = ["systemctl", "--user", "kill", UNIT, "--signal=SIGKILL"]
-    there = started(tmp_path / "ended")
-    assert there.call(f"fetch {RUN}").returncode == 0
-    asked = [call[2:4] for call in there.calls("systemctl") if call[3] == UNIT]
-    assert kill in there.calls("systemctl") and asked[-2:] == [["show", UNIT], ["kill", UNIT]]
-    assert there.call(f"status {RUN}").stdout.decode().startswith("state=exited code=0")
-    going = started(tmp_path / "going", FAKE_SYSTEMD_MODE="hold")
-    assert going.call(f"fetch {RUN}").returncode == 0
-    assert kill not in going.calls("systemctl")
+    """A read-only folder would keep the copy for good, and with it every later job away from this host; an unreadable file would lose the result. A link is not followed."""
+    there = started(tmp_path)
+    folder, outside = there.runs / RUN, tmp_path / "outside"
+    outside.mkdir()
+    (outside / "kept").write_text("x")
+    outside.chmod(0o500)
+    for parent in (folder / "src" / "cache", folder / "out" / "deep"):
+        (parent / "m").mkdir(parents=True)
+        (parent / "m" / "file").write_text("held")
+        (parent / "m" / "file").chmod(0)
+        (parent / "m").chmod(0o500)
+        parent.chmod(0)
+    (folder / "out" / "link").symlink_to(outside)
+    answer = there.call(f"fetch {RUN}")
+    assert answer.returncode == 0
+    with tarfile.open(fileobj=io.BytesIO(answer.stdout)) as tar:
+        held = tar.extractfile("out/deep/m/file")
+        assert held is not None and held.read() == b"held"
+    assert there.call(f"clean {RUN}").returncode == 0 and not folder.exists()
+    assert (outside / "kept").exists() and outside.stat().st_mode & 0o777 == 0o500
+    outside.chmod(0o700)  # so that the temporary folder can be deleted
+
+
+def test_invariant_a_start_that_failed_after_its_service_started_stops_it(tmp_path: Path) -> None:
+    """systemd-run can fail once the service is up. Its folder is what the listing is made of, so it goes only when the service is known not to run: otherwise the next sweep would call the host empty and the job would run twice."""
+    there = JobHost(tmp_path)
+    assert there.call(f"start {RUN}", bundle(), FAKE_SYSTEMD_MODE="late").returncode == 69
+    assert not list(there.systemd.glob("*.json")) and not (there.runs / RUN).exists()
+    stuck = {"FAKE_SYSTEMD_MODE": "late", "FAKE_STOP_FAILS": "1"}
+    assert there.call(f"start {OTHER}", bundle(), **stuck).returncode == 69
+    assert f"{OTHER} state=running" in there.call("status").stdout.decode()
+    assert there.call(f"clean {OTHER}").returncode == 0  # the next sweep ends it
 
 
 def test_clean_stops_the_service_drops_what_systemd_keeps_and_deletes_the_copy(
@@ -633,14 +686,13 @@ def test_a_clean_that_could_not_read_the_service_does_not_answer_success_for_wha
 
 def test_a_clean_that_could_not_delete_the_folder_does_not_answer_success(tmp_path: Path) -> None:
     there = started(tmp_path)
-    out = there.runs / RUN / "out"
-    out.chmod(0o500)  # its files cannot be deleted
+    there.runs.chmod(0o500)  # the run's folder cannot be taken out of it
     try:
         answer = there.call(f"clean {RUN}")
-        assert answer.returncode == 1 and (out / "result.txt").exists()
+        assert answer.returncode == 1 and (there.runs / RUN).exists()
         assert RUN in there.call("status").stdout.decode()
     finally:
-        out.chmod(0o700)
+        there.runs.chmod(0o700)
 
 
 @pytest.mark.parametrize(
@@ -648,13 +700,16 @@ def test_a_clean_that_could_not_delete_the_folder_does_not_answer_success(tmp_pa
     [
         None,  # no slice file: systemd makes the slice up, with no limit
         "LoadState=loaded\nFragmentPath=\nMemoryMax=infinity\n",
-        "LoadState=loaded\nFragmentPath=\nMemoryMax=8589934592\n",  # a limit, but no file behind it
-        "LoadState=loaded\nFragmentPath=/x/pastorejobs.slice\nMemoryMax=infinity\n",
-        "LoadState=not-found\nFragmentPath=\nMemoryMax=8589934592\n",
+        # the limits, but no file behind them
+        "LoadState=loaded\nFragmentPath=\nMemoryMax=8589934592\nCPUQuotaPerSecUSec=2s\n",
+        "LoadState=loaded\nFragmentPath=/x/pastorejobs.slice\nMemoryMax=infinity\nCPUQuotaPerSecUSec=2s\n",
+        "LoadState=loaded\nFragmentPath=/x/pastorejobs.slice\nMemoryMax=8589934592\nCPUQuotaPerSecUSec=infinity\n",
+        "LoadState=loaded\nFragmentPath=/x/pastorejobs.slice\nMemoryMax=8589934592\n",
+        "LoadState=not-found\nFragmentPath=\nMemoryMax=8589934592\nCPUQuotaPerSecUSec=2s\n",
         "",
     ],
 )
-def test_start_is_refused_where_the_slice_is_not_installed_with_a_memory_limit(
+def test_start_is_refused_where_the_slice_is_not_installed_with_both_limits(
     tmp_path: Path, shown: str | None
 ) -> None:
     """`--slice=` with no slice file makes a slice with no cap and says nothing, so the share of the host would not be enforced: nothing starts (exit 70, the host's fault) and nothing is left."""
@@ -666,7 +721,8 @@ def test_start_is_refused_where_the_slice_is_not_installed_with_a_memory_limit(
     answer = there.call(f"start {RUN}", bundle())
     assert answer.returncode == 70
     assert (
-        answer.stderr == b"refused: pastorejobs.slice is not installed here with a memory limit\n"
+        answer.stderr
+        == b"refused: pastorejobs.slice is not installed here with a CPU and a memory limit\n"
     )
     assert there.calls("systemd-run") == [] and not there.runs.exists()
     assert list((there.base / "incoming").iterdir()) == []
@@ -782,7 +838,7 @@ def test_the_slice_template_caps_all_jobs_together_with_no_swap_at_the_lowest_cp
     slice_unit = {key: value for key, _, value in pairs}
     assert slice_unit == {
         "Description": "pastore CPU jobs on this host (R37)",
-        "CPUQuota": "400%",
+        "CPUQuota": "200%",
         "MemoryMax": "8G",
         "MemorySwapMax": "0",
         "CPUWeight": "idle",

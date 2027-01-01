@@ -874,7 +874,7 @@ def test_a_run_on_the_executor_ends_by_its_carriers_exit_code_and_word(
     assert len(a.rig.run_in_calls) == (1 if status == "done" else 0)
 
 
-@pytest.mark.parametrize("word", ["", "timeout", "signal"])
+@pytest.mark.parametrize("word", ["", "timeout", "signal", "oom-kill", "core-dump", "resources"])
 def test_invariant_a_carriers_own_exit_code_is_never_read_as_the_jobs_ok_exit(
     tmp_path: Path, word: str
 ) -> None:

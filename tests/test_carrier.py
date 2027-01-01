@@ -250,6 +250,26 @@ def test_a_result_that_cannot_be_fetched_is_the_hosts_not_the_jobs(
     assert call.verbs() == ["start", "fetch", "clean"] and "out/result.txt" not in garbled.files()
 
 
+def test_a_failure_of_this_machine_is_not_the_jobs_and_deletes_nothing_there(
+    tmp_path: Path,
+) -> None:
+    """A full disk here while the result is written, or while the code is packed, leaves the word for a run that may still be there, so the job is not charged and waits for the host's answer; no `clean` deletes a result that was ready."""
+    run = Carried(tmp_path)
+    (run.folder / "out").rmdir()
+    (run.folder / "out").write_text("in the way")  # so the result cannot be written
+    call = Calls(start=[ENDED])
+    assert run.carry(call) == 1 and run.end() == "unreachable"
+    assert call.verbs() == ["start", "fetch"]
+    for broken in (OSError(28, "No space left"), subprocess.CalledProcessError(128, "git")):
+        packing = Carried(tmp_path / type(broken).__name__)
+
+        def pack(_sent: object, _tar: object, error: Exception = broken) -> None:
+            raise error
+
+        assert carrier.carry(packing.folder, call := Calls(), pack=pack) == 1
+        assert packing.end() == "unreachable" and call.verbs() == []
+
+
 @pytest.mark.parametrize("first", ["state=starting", "state=unknown"])
 def test_the_carrier_waits_while_the_run_is_starting_or_its_state_cannot_be_read(
     tmp_path: Path, first: str

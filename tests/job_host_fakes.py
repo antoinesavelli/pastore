@@ -44,15 +44,16 @@ DRIVER = (
     "sys.exit(mod.main())\n"
 )
 FAKE_HEAD = (
-    "import json, os, subprocess, sys, time\n"
+    "import json, os, shlex, subprocess, sys, time\n"
     "from pathlib import Path\n"
     "state = Path(os.environ['FAKE_SYSTEMD'])\n"
     "args = sys.argv[1:]\n"
     "with (state / 'calls.log').open('a') as log:\n"
     "    log.write(json.dumps([Path(sys.argv[0]).name, *args]) + '\\n')\n"
 )
-# Runs the command at once and keeps what systemd would show of a service that ended and remains;
-# FAKE_SYSTEMD_MODE=hold leaves it "running" and never runs it, =refuse fails as systemd-run would;
+# Runs the command at once, then the service's ExecStopPost, and keeps a service that failed, as systemd does (one
+# that ended well is gone); FAKE_SYSTEMD_MODE=hold leaves it "running" and never runs it, =refuse fails as
+# systemd-run would, =late fails so after the service started;
 # FAKE_START_S makes it take that many seconds first, as a busy systemd would.
 FAKE_SYSTEMD_RUN = FAKE_HEAD + (
     "cut = args.index('--')\n"
@@ -67,14 +68,18 @@ FAKE_SYSTEMD_RUN = FAKE_HEAD + (
     "if mode == 'refuse':\n"
     "    sys.exit('Failed to start transient service unit')\n"
     "time.sleep(float(os.environ.get('FAKE_START_S', '0')))\n"
-    "shown = {'ActiveState': 'active', 'SubState': 'running', 'Result': 'success', 'ExecMainCode': '0', 'ExecMainStatus': '0'}\n"
+    "kept = state / (unit + '.json')\n"
+    "if mode != 'run':\n"
+    "    kept.write_text(json.dumps({'ActiveState': 'active'}))\n"
+    "if mode == 'late':\n"
+    "    sys.exit('Connection reset by peer')\n"
     "if mode == 'run':\n"
     "    with open(props['StandardOutput'].removeprefix('file:'), 'wb') as out, open(props['StandardError'].removeprefix('file:'), 'wb') as err:\n"
     "        code = subprocess.run(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err).returncode\n"
-    "    ok = code == 0\n"
-    "    shown = {'ActiveState': 'active' if ok else 'failed', 'SubState': 'exited' if ok else 'failed',\n"
-    "             'Result': 'success' if ok else 'exit-code', 'ExecMainCode': '1', 'ExecMainStatus': str(code)}\n"
-    "(state / (unit + '.json')).write_text(json.dumps(shown))\n"
+    "    env |= {'SERVICE_RESULT': 'exit-code' if code else 'success', 'EXIT_CODE': 'exited', 'EXIT_STATUS': str(code)}\n"
+    "    subprocess.run(shlex.split(props['ExecStopPost'].replace('$$', '$')), env=env, check=True)\n"
+    "    if code:\n"
+    "        kept.write_text(json.dumps({'ActiveState': 'failed'}))\n"
 )
 # `show` prints the kept state, or what systemd says of a unit it does not have; `stop` ends an active
 # one and `reset-failed` drops a failed one, as systemd does for a transient unit. The slice is shown
@@ -84,7 +89,7 @@ FAKE_SYSTEMCTL = FAKE_HEAD + (
     "assert args[0] == '--user', args\n"
     "verb, unit = args[1], args[2]\n"
     "if unit.endswith('.slice'):\n"
-    "    made_up = 'LoadState=loaded\\nFragmentPath=\\nMemoryMax=infinity\\n'\n"
+    "    made_up = 'LoadState=loaded\\nFragmentPath=\\nMemoryMax=infinity\\nCPUQuotaPerSecUSec=infinity\\n'\n"
     "    print((state / 'slice').read_text() if (state / 'slice').exists() else made_up, end='')\n"
     "    sys.exit(0)\n"
     "if verb == 'stop':\n"
@@ -92,7 +97,7 @@ FAKE_SYSTEMCTL = FAKE_HEAD + (
     "    if os.environ.get('FAKE_STOP_FAILS'):\n"
     "        sys.exit('Failed to stop unit: Connection timed out')\n"
     "kept = state / (unit + '.json')\n"
-    "gone = {'ActiveState': 'inactive', 'SubState': 'dead', 'Result': 'success', 'ExecMainCode': '0', 'ExecMainStatus': '0'}\n"
+    "gone = {'ActiveState': 'inactive'}\n"
     "shown = json.loads(kept.read_text()) if kept.exists() else gone\n"
     "if verb == 'show':\n"
     "    print(''.join(f'{k}={v}\\n' for k, v in shown.items()), end='')\n"
@@ -159,7 +164,7 @@ class JobHost:
         self.slice = self.systemd / "slice"
         installed = self.home / ".config" / "systemd" / "user" / "pastorejobs.slice"
         self.slice.write_text(
-            f"LoadState=loaded\nFragmentPath={installed}\nMemoryMax={8 * 1024**3}\n"
+            f"LoadState=loaded\nFragmentPath={installed}\nMemoryMax={8 * 1024**3}\nCPUQuotaPerSecUSec=2s\n"
         )
         programs = {
             self.bin / "systemd-run": FAKE_SYSTEMD_RUN,
@@ -210,10 +215,17 @@ class JobHost:
         log = self.systemd / "ssh.log"
         return log.read_text().splitlines() if log.exists() else []
 
+    def ended(self, run_id: str, end: str, cut: str = "") -> None:
+        """Leave what systemd writes as the run's service ends, and drop the service: its result, how the job's process ended and its status; `cut`, the result at the moment it was told to stop."""
+        (self.runs / run_id / "end").write_text(end + "\n")
+        if cut:
+            (self.runs / run_id / "cut").write_text(cut + "\n")
+        (self.systemd / f"pastore-job-{run_id}.service.json").unlink(missing_ok=True)
+
     def show(self, run_id: str, **shown: str) -> None:
         """Set what systemd shows of the run's service; with nothing, systemd no longer has it."""
         kept = self.systemd / f"pastore-job-{run_id}.service.json"
         if shown:
             kept.write_text(json.dumps(shown))
         else:
-            kept.unlink()
+            kept.unlink(missing_ok=True)

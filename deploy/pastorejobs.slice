@@ -9,7 +9,7 @@
 Description=pastore CPU jobs on this host (R37)
 
 [Slice]
-CPUQuota=400%
+CPUQuota=200%
 MemoryMax=8G
 MemorySwapMax=0
 CPUWeight=idle
