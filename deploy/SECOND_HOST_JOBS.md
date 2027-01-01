@@ -3,7 +3,7 @@
 What this sets up: pastore on the workstation may start a CPU job on the second host (policy role
 `executor`) through one SSH key that can run one program there, `pastore_job_host.py`, with five commands:
 `start`, `status`, `stop`, `fetch`, `clean`, each with one run id (`status` alone lists the runs). A job
-runs as a transient service of the user's own systemd, in `pastore-jobs.slice`. No sudo, no new open port,
+runs as a transient service of the user's own systemd, in `pastorejobs.slice`. No sudo, no new open port,
 no change to the model server on that host.
 
 What the key is worth, said plainly: it runs whatever job pastore sends, as `<user>`, so holding it is
@@ -56,7 +56,7 @@ Copy two files from this repo's `deploy/` folder to the second host by your usua
 
 ```sh
 install -D -m 0755 pastore_job_host.py ~/.local/lib/pastore/pastore_job_host.py
-install -D -m 0644 pastore-jobs.slice ~/.config/systemd/user/pastore-jobs.slice
+install -D -m 0644 pastorejobs.slice ~/.config/systemd/user/pastorejobs.slice
 systemctl --user daemon-reload
 ```
 
@@ -66,7 +66,7 @@ this file with a memory limit in bytes: systemd would otherwise make up a slice 
 at all. Check it once by hand:
 
 ```sh
-systemctl --user show pastore-jobs.slice -p LoadState -p FragmentPath -p MemoryMax
+systemctl --user show pastorejobs.slice -p LoadState -p FragmentPath -p MemoryMax
 # LoadState=loaded, FragmentPath=<the file above>, MemoryMax=<a number of bytes>, not "infinity"
 ```
 
@@ -134,7 +134,7 @@ of its consumer's folder, not the working folder.
 2. Workstation, once `pastore status` shows no run on that host:
    `ssh second-host-jobs status` must print the memory line only (no run left).
 3. Second host: delete the line of step 3 from `~/.ssh/authorized_keys`, then
-   `rm -r ~/.local/lib/pastore ~/.local/share/pastore-jobs ~/.config/systemd/user/pastore-jobs.slice`
+   `rm -r ~/.local/lib/pastore ~/.local/share/pastore-jobs ~/.config/systemd/user/pastorejobs.slice`
    and `systemctl --user daemon-reload`.
 4. Workstation: remove the `Host second-host-jobs` block from `~/.ssh/config` and delete
    `~/.ssh/pastore_jobs` and `~/.ssh/pastore_jobs.pub`.
@@ -144,7 +144,7 @@ of its consumer's folder, not the working folder.
 | Path | What |
 |---|---|
 | `~/.local/lib/pastore/pastore_job_host.py` | The program the key runs |
-| `~/.config/systemd/user/pastore-jobs.slice` | The limits of all jobs together |
+| `~/.config/systemd/user/pastorejobs.slice` | The limits of all jobs together |
 | `~/.local/share/pastore-jobs/runs/<run id>/` | One run: the commit's files (`src`), its result (`out`), its two logs; deleted once fetched |
 | `~/.local/share/pastore-jobs/incoming/<run id>.<pid>/` | A start still being received; moved to `runs/` when whole, deleted when not |
 | `~/.local/share/pastore-jobs/ended/<run id>` | An empty file per run id that was stopped or cleaned, so that a start of it arriving late starts nothing; deleted by a later `clean` once a week old |
