@@ -1,6 +1,6 @@
 """The pastore command line: start, stop, status (state plus the gateway's /pastore/status), add/remove (gated), check [--contract], run-now, rerun, ack, ack-workload, reset.
 
-Depends on: spec (Level, Pair, TaskSpec, WORKSTATION), policy, manifest, state, dispatcher (serve), contract, placement (over_share), hosts (HttpJson, injected for the gateway read), checks/runner real bindings; binds the real clock only here.
+Depends on: spec (Level, Pair, TaskSpec), policy, manifest, state, dispatcher (serve), contract, carrier (start_carrier), placement (nowhere), hosts (HttpJson, injected for the gateway read), checks/runner real bindings; binds the real clock only here.
 """
 
 import argparse
@@ -22,12 +22,13 @@ from pathlib import Path
 from typing import Literal, TextIO
 
 from pastore import hosts
+from pastore.carrier import start_carrier
 from pastore.checks import OLLAMA_URL, real_host
 from pastore.contract import run_contract
 from pastore.dispatcher import Deps, serve
 from pastore.hosts import HttpJson
 from pastore.manifest import ManifestError, load_manifest
-from pastore.placement import over_share
+from pastore.placement import nowhere
 from pastore.policy import (
     Policy,
     PolicyError,
@@ -38,7 +39,7 @@ from pastore.policy import (
     with_job_removed,
 )
 from pastore.runner import start_run
-from pastore.spec import WORKSTATION, Level, Pair, TaskSpec
+from pastore.spec import Level, Pair, TaskSpec
 from pastore.state import (
     DispatcherLock,
     LockHeld,
@@ -346,9 +347,10 @@ def _add(ctx: Ctx, args: argparse.Namespace) -> int:
     pair = _new_pair(spec, args)
     if isinstance(pair, str):
         return _refuse(pair)
-    if spec.needs is not None and over_share(policy.hosts[WORKSTATION], spec.needs):
+    where = None if spec.needs is None else nowhere(policy.hosts, spec.needs, spec.hosts)
+    if where is not None:
         return _refuse(
-            f"{args.ref}: its needs are over the share for jobs on {WORKSTATION} "
+            f"{args.ref}: its needs are over the share for jobs on {where} "
             "(job_cpus and job_mem_gib in policy.yaml), so it could never start"
         )
     if not _has_contract_pass(ctx, args.ref, spec.fingerprint):
@@ -458,6 +460,7 @@ def _start(ctx: Ctx, _args: argparse.Namespace) -> int:
         host=real_host(),
         run_in=_run_in,
         start=start_run,
+        start_away=start_carrier,
         base_env=dict(os.environ),
         ollama_url=OLLAMA_URL,
         http_json=hosts.http_json,

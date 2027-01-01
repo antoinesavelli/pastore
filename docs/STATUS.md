@@ -11,7 +11,7 @@ front door (`pastore-gateway.service`, `:11434`) are user services on the workst
 (`pastore-executor-link.service`) reaches the second Ollama host. It is a single-user tool. The real `policy.yaml` is
 private and gitignored; `policy.example.yaml` is the placeholder the repo ships.
 
-**Tests.** About 1,800 tests (1,809 on 2026-12-30), all against fakes: no test touches a real GPU, a real Ollama
+**Tests.** About 2,200 tests (2,229 on 2026-12-31, on the branch of phase 10), all against fakes: no test touches a real GPU, a real Ollama
 or real systemd. ruff, `ruff format --check` and `mypy --strict` are clean. v5 was built in units by AI coding agents,
 each unit checked by a separate fresh reviewer against the tests and checks; the owner decides what is listed.
 
@@ -29,6 +29,7 @@ each unit checked by a separate fresh reviewer against the tests and checks; the
 | 7 Audit | Run 2026-12-29; fixes in D-068 and D-069 |
 | 8 Soak and close | Remaining |
 | 9 CPU jobs on the workstation (R36, D-072) | Built and audited on a branch; the audit's findings fixed or listed as left in D-072; merged 2026-12-30; the dispatcher and the gateway run it since their restart of 2026-12-31. Check 16 run live that day: the share set to 4 CPUs and 8 GiB, a first CPU job (a project's test suite, 2 CPUs and 2 GiB) passed its contract test, was listed and ran once to `done`; its scope showed `CPUQuota` 200%, `MemoryMax` 2 GiB and no swap, read back from systemd and the cgroup files, its process had neither session variable and an empty `CUDA_VISIBLE_DEVICES`, and no `pastore-*` scope or failed unit was left. That a GPU fault does not hold a CPU job is shown by test only: there was none during the run |
+| 10 CPU jobs on the executor first (R37, D-073 to D-075) | Built on the branch `feat/executor-jobs` on 2026-12-31, with tests against a scripted ssh and systemd; an audit's findings are fixed or listed as left in D-073 to D-075. Not merged, not live, not set up on the second host: no key, program or slice is installed there, and no host has a share. Check 17 has not been run. The owner's install steps are in `deploy/SECOND_HOST_JOBS.md` |
 
 ## Open items
 
@@ -47,3 +48,7 @@ each unit checked by a separate fresh reviewer against the tests and checks; the
 - Check 13 has no recorded result, and check 12 is to be repeated once the watched workload is up, so kill line 1 is
   unread; the reviews for kill lines 2 and 4 are waived (D-070).
 - The contract test has no scenario that reaches the reader (D-060 was found on a live run).
+- R37 (on a branch) has run against no real second host: whether the user's systemd there has the cpu and memory
+  controllers, how `RuntimeMaxSec` ends a job there, and the whole SSH path are unmeasured (D-073). With a share set,
+  every listed CPU job whose task does not say `hosts: [workstation]` goes there first, pastore's own test suite
+  included.

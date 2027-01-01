@@ -1,4 +1,4 @@
-"""Chooses the Ollama host for one run of a model from each host's models, loaded models and active runs (R25, D-041); says whether a CPU job fits a host's share for jobs (R36).
+"""Chooses the Ollama host for one run of a model from each host's models, loaded models and active runs (R25, D-041); says whether a CPU job fits a host's share for jobs (R36) and which hosts it may use, in what order (R37).
 
 Depends on: pastore.spec (GIB, Host, Needs, WORKSTATION, idle_reason); pure code, no I/O and no clock.
 """
@@ -112,6 +112,20 @@ def place(model: str, loads: Sequence[HostLoad]) -> str | None:
 def over_share(host: Host, needs: Needs) -> bool:
     """True when a CPU job could never start on the host: alone it is over the host's share for jobs (R36)."""
     return needs.cpus > host.job_cpus or needs.mem_bytes > host.job_mem_gib * GIB
+
+
+def job_hosts(hosts: Mapping[str, Host], only: Sequence[str] = ()) -> list[Host]:
+    """The hosts a CPU job may run on, first choice first: every other host that has a share, in policy order, then the workstation; `only` (a task's `hosts`) narrows them (R37)."""
+    away = [h for h in hosts.values() if h.name != WORKSTATION and h.job_cpus]
+    return [h for h in (*away, hosts[WORKSTATION]) if not only or h.name in only]
+
+
+def nowhere(hosts: Mapping[str, Host], needs: Needs, only: Sequence[str] = ()) -> str | None:
+    """The hosts a CPU job may run on, as text, when it could never start on any of them (alone it is over each one's share, R36, R37); None when one could take it."""
+    may = job_hosts(hosts, only)
+    if any(not over_share(host, needs) for host in may):
+        return None
+    return " or ".join(host.name for host in may) or "a host it names"
 
 
 def cpu_wait(

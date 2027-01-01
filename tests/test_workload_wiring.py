@@ -57,6 +57,8 @@ DETAIL = (
     "signal=health disruption=2026-10-24T02:03:00Z..ongoing"
 )
 WARNING = f"<4>pastore: workload-overlap {DETAIL}\n"
+HELD = ", other hosts held until 2026-10-24T02:18:00Z"  # R37: 15 min after the health signal turned bad at 02:03
+HOLD = f"<4>pastore: workload-hold until 2026-10-24T02:18:00Z stopped={RUN_A}\n"
 
 
 def at(minutes: float) -> datetime:
@@ -183,7 +185,9 @@ def test_check_15_an_overlap_records_one_event_over_many_ticks_and_warns_on_stde
     w.tick_at(4)
     [event] = w.rig.events("workload-overlap")
     assert (event.ref, event.at, event.detail) == ("c/a", at(4).isoformat(), f"{KEY} {DETAIL}")
-    assert capsys.readouterr().err == WARNING
+    assert (
+        capsys.readouterr().err == WARNING + HOLD
+    )  # R37: the trouble also stops the run, said once
     for minutes in (5, 6, 7):
         w.tick_at(minutes)
     assert len(w.rig.events("workload-overlap")) == 1 and capsys.readouterr().err == ""
@@ -197,7 +201,9 @@ def test_check_15_the_dedupe_survives_a_dispatcher_restart_and_the_run_ending(
     assert w.overlap_events() == [f"{KEY} {DETAIL}"]
     w.rig.d = Dispatcher(w.rig.deps, w.rig.state, PolicyCache(w.rig.policy, lambda _m: None))
     w.tick_at(9)
-    assert w.overlap_events() == [f"{KEY} {DETAIL}"] and capsys.readouterr().err == ""
+    assert w.overlap_events() == [f"{KEY} {DETAIL}"]
+    # R37: a new dispatcher says once more that the other hosts are held, never the overlap again.
+    assert capsys.readouterr().err == HOLD.replace(RUN_A, "none")
 
 
 @dataclass(frozen=True)
@@ -227,21 +233,33 @@ def outcome_of(w: Wired) -> Outcome:
     )
 
 
-def test_check_15_an_overlap_never_stops_a_run_or_changes_work(tmp_path: Path) -> None:
+def test_r37_trouble_stops_the_run_on_the_executor_uncharged_and_an_overlap_alone_changes_nothing(
+    tmp_path: Path,
+) -> None:
+    """R37 reverses check 15's "an overlap never stops a run" (D-075): the run on the executor is stopped and its job runs again on the workstation, with no attempt counted. With no trouble, work is as before."""
     hit = overlap_scenario(tmp_path / "hit", down=True)
     clean = overlap_scenario(tmp_path / "clean", down=False)
     assert (
         len(hit.rig.events("workload-overlap")) == 1 and clean.rig.events("workload-overlap") == []
     )
-    got = outcome_of(hit)
-    assert got == outcome_of(clean)
-    kinds = [kind for kind, _, _ in got.events]
-    assert kinds.count("run-start") == 2 and kinds.count("done") == 2
-    assert got.stopped == [False, False]
-    assert {(ref, host_name) for ref, host_name, _, _ in got.done} == {
+    untouched = outcome_of(clean)
+    assert untouched.stopped == [False, False] and untouched.start_models == [MODEL, MODEL]
+    assert {(ref, host_name) for ref, host_name, _, _ in untouched.done} == {
         ("c/a", EXECUTOR),
         ("c/b", WORKSTATION),
     }
+    got = outcome_of(hit)
+    assert [event for event in got.events if event[0] in ("run-start", "run-end")] == [
+        ("run-start", "c/a", f"{RUN_A} m executor"),
+        ("run-end", "c/a", f"{RUN_A} stopped -15 workload-hold"),
+        ("run-start", "c/a", "20261024T020400-1 m workstation"),
+        ("run-end", "c/a", "20261024T020400-1 done 0"),
+        ("run-start", "c/b", "20261024T020700-1 m workstation"),  # nothing new on the held host
+    ]
+    assert got.stopped == [True, False, False]
+    assert not any(kind == "failed" for kind, _, _ in got.events)
+    job = hit.rig.state.get_job("c/a", MODEL)
+    assert job is not None and (job.status, job.attempts, job.crash_streak) == ("done", 0, 0)
 
 
 def test_check_15_no_overlap_records_nothing_and_the_watch_is_armed(
@@ -314,21 +332,24 @@ def test_check_15_a_run_on_the_workstation_is_never_a_span(
     assert all(f"--since=@{since}" in read for read in w.journal.reads[-2:])
 
 
-def test_check_15_the_watch_runs_after_placement_and_on_draining_ticks_only_while_work_remains(
+def test_check_15_the_watch_runs_before_placement_and_on_draining_ticks_only_while_work_remains(
     tmp_path: Path,
 ) -> None:
+    """R37: the signals are read first, so that what a tick places already obeys them (it was after placement before D-075)."""
     w = Wired(tmp_path)
     started_at_read: list[int] = []
     w.journal.on_read = lambda: started_at_read.append(len(w.rig.handles))
     w.tick_at(0)
-    assert started_at_read == [1, 1]
+    assert started_at_read == [0, 0]
     assert [read[2] for read in w.journal.reads] == [HEALTH_UNIT, WORKLOAD_UNIT]
     w.rig.state.request_stop("graceful")
     assert w.tick_at(1) is True
     assert len(w.journal.reads) == 4
     w.rig.handles[0].codes = [0]
     assert w.tick_at(2) is False
-    assert len(w.journal.reads) == 4
+    assert (
+        len(w.journal.reads) == 6
+    )  # read first, while the tick still holds the run it then sees ended
     assert all(read[0] == "journalctl" and "--user" not in read for read in w.journal.reads)
     assert all(call[0] not in ("ssh", "sudo") for call in w.recorder.calls)
 
@@ -454,15 +475,15 @@ def test_check_15_status_shows_the_watch_and_the_overlap_until_ack_workload(
     w = overlap_scenario(tmp_path, down=True)
     [event] = w.rig.events("workload-overlap")
     assert w.workload_status() == [
-        "workload watch: down",
+        "workload watch: down" + HELD,
         f"workload-overlap: {event.at} {DETAIL}",
         "run pastore ack-workload once reviewed",
     ]
     assert w.cli("ack-workload") == (0, "acked 1 workload-overlap event(s)\n")
-    assert w.workload_status() == ["workload watch: down"]
+    assert w.workload_status() == ["workload watch: down" + HELD]
     assert w.cli("ack-workload") == (0, "acked 0 workload-overlap event(s)\n")
     assert w.rig.state.unacked_workload_overlaps() == []
-    assert w.workload_status() == ["workload watch: down"]
+    assert w.workload_status() == ["workload watch: down" + HELD]
     assert [e.detail for e in w.rig.events("workload-ack")] == ["cleared 0", "cleared 1"]
 
 
@@ -475,14 +496,15 @@ def test_check_15_the_overlap_shows_until_acked_whatever_the_watch_status(tmp_pa
     [event] = w.rig.events("workload-overlap")
     w.journal.add(HEALTH_UNIT, 5, UP)
     w.tick_at(6)
-    assert w.rig.state.workload_watch() == "armed" and len(w.rig.events("workload-overlap")) == 1
+    assert w.rig.state.workload_watch() == "armed" + HELD
+    assert len(w.rig.events("workload-overlap")) == 1
     assert w.workload_status() == [
-        "workload watch: armed",
+        "workload watch: armed" + HELD,
         f"workload-overlap: {event.at} {DETAIL}",
         "run pastore ack-workload once reviewed",
     ]
     assert w.cli("ack-workload") == (0, "acked 1 workload-overlap event(s)\n")
-    assert w.workload_status() == ["workload watch: armed"]
+    assert w.workload_status() == ["workload watch: armed" + HELD]
 
 
 def test_check_15_status_prints_an_overlap_line_as_one_escape_free_line(tmp_path: Path) -> None:
@@ -507,7 +529,7 @@ def test_check_15_an_overlap_after_an_ack_shows_alone(tmp_path: Path) -> None:
     w.journal.add(HEALTH_UNIT, 7, DOWN)
     w.tick_at(8)
     shown = w.workload_status()
-    assert len(shown) == 3 and shown[0] == "workload watch: down"
+    assert len(shown) == 3 and shown[0] == "workload watch: down" + HELD.replace("02:18", "02:22")
     assert "disruption=2026-10-24T02:07:00Z..ongoing" in shown[1] and "02:03:00Z" not in shown[1]
     assert w.cli("ack-workload")[1] == "acked 1 workload-overlap event(s)\n"
 
@@ -588,11 +610,14 @@ def test_check_15_the_watch_follows_the_policy_file_on_and_off(tmp_path: Path) -
     w.rig.watch = WATCH
     w.rig.list_jobs(["c/a"])
     w.tick_at(2)
-    assert w.rig.state.workload_watch() == "armed" and len(w.journal.reads) == 2
+    # A watch just added knows nothing of the workload before now, which holds the other hosts for 15 min (R37).
+    assert w.rig.state.workload_watch() == "armed, other hosts held until 2026-10-24T02:17:00Z"
+    assert len(w.journal.reads) == 2 and w.rig.state.workload_trouble() == (at(2), frozenset())
     w.rig.watch = ""
     w.rig.list_jobs(["c/a"])
     w.tick_at(3)
     assert w.rig.state.workload_watch() == "off" and len(w.journal.reads) == 2
+    assert w.rig.state.workload_trouble() is None
 
 
 def test_check_15_a_state_with_the_retired_rows_still_opens_and_the_watch_works(
@@ -619,7 +644,7 @@ def test_check_15_a_state_with_the_retired_rows_still_opens_and_the_watch_works(
     w.tick_at(4)
     [event] = w.rig.events("workload-overlap")
     assert w.workload_status() == [
-        "workload watch: down",
+        "workload watch: down" + HELD,
         f"workload-overlap: {event.at} {DETAIL}",
         "run pastore ack-workload once reviewed",
     ]

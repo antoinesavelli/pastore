@@ -7,6 +7,9 @@
 # at it (D-041). Each host's vram_gib is the usable VRAM its Ollama reports, in GiB (D-050).
 # Optional on the workstation, both or neither: job_cpus and job_mem_gib, the whole CPUs and GiB of memory that CPU jobs
 # (tasks with `needs`) may use together (R36). Such a job is listed by its task alone: `- {task: "example/tests"}`.
+# Optional on any other host, all three or none: job_cpus, job_mem_gib and job_ssh, the SSH alias of the job runner
+# installed there (deploy/SECOND_HOST_JOBS.md). CPU jobs then start on that host first (R37), for example:
+#   second: {url: "http://127.0.0.1:11436", vram_gib: 10.0, max_models: 1, parallel: 1, context: 8192, job_cpus: 4, job_mem_gib: 8, job_ssh: "second-host-jobs"}
 version: 2
 hosts:
   workstation: {url: "http://127.0.0.1:11435", vram_gib: 20.0, max_models: 1, parallel: 1, context: 32768, job_cpus: 4, job_mem_gib: 8}
@@ -24,7 +27,7 @@ jobs:
   - {task: "example/index", model: "nomic-embed-text", evidence: "/srv/projects/example/evidence.json", sha256: "0000000000000000000000000000000000000000000000000000000000000000"}
 # Optional: bare host names callers may use for the gateway in their URL. A request whose Host header is a name not listed here gets 403 (the guard against DNS rebinding); IP addresses and `localhost` always pass. The gateway reads this at its start.
 # gateway_names: ["workstation", "host.docker.internal"]
-# Optional: watch a foreign workload. The log lines of its units in this machine's journal are read each tick and compared with the runs on the executor; an overlap is recorded and alerted, never acted on. Leave the section out to switch the watch off.
+# Optional: watch a foreign workload. The log lines of its units in this machine's journal are read each tick and compared with the runs on the executor; an overlap is recorded and alerted. While a signal other than `status` is bad, for 15 min after, and for 15 min after `status` turns bad, the runs on every host but the workstation are stopped uncharged and nothing starts there (R37). Leave the section out to switch the watch off.
 watch:
   status: health                  # the signal whose latest sample in the status window sets armed / down
   signals:                        # 1..8 signals, unique names; units are read in first-seen order

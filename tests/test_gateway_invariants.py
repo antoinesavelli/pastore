@@ -14,7 +14,9 @@ ROOT = Path(__file__).resolve().parent.parent
 GATEWAY = ROOT / "pastore" / "gateway"
 CLOCK_ALLOWED = {"__main__.py"}
 DISPATCHER_ONLY = {
+    "pastore.carrier",
     "pastore.dispatcher",
+    "pastore.remote",
     "pastore.runner",
     "pastore.cli",
     "pastore.contract",

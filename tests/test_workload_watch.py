@@ -182,7 +182,7 @@ def test_check_15_a_workload_that_stays_down_keeps_its_overlap_on_later_reads() 
 def test_check_15_a_disruption_ending_before_the_run_does_not_overlap() -> None:
     lines = [reach(-30, True), reach(-20, False), reach(-10, True)]
     result = watch(at(5), [span(0, None)], fixed(lines))
-    assert result == ww.Watch("armed", ())
+    assert result == ww.Watch("armed", (), at(-20))  # R37: the status signal turned bad at -20
 
 
 def test_check_15_lag_900_is_good_and_901_is_bad() -> None:

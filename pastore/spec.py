@@ -23,6 +23,8 @@ WORKSTATION = "workstation"
 GIB = 1024**3
 BASE_ENV_KEYS = ("PATH", "HOME", "LANG", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
 RUN_DIR_ENV = "PASTORE_RUN_DIR"
+# R37: an ssh Host alias as policy.yaml may name one and pastore puts on a command line; no leading '-', so never an option.
+SSH_ALIAS = r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
 SOURCE_KINDS = ("cgroup", "peer", "ancestor", "under")
 EXCLUDABLE_KINDS = ("cgroup", "peer")
 
@@ -58,6 +60,8 @@ class Host:
     # R36: the whole CPUs and GiB of memory CPU jobs may use on this host together; 0 is none.
     job_cpus: int = 0
     job_mem_gib: int = 0
+    # R37: the ssh Host alias pastore reaches a second host's job runner by; set with a share on any host but the workstation.
+    job_ssh: str = ""
 
 
 @dataclass(frozen=True)
@@ -179,6 +183,8 @@ class TaskSpec:
     fingerprint: str
     # Set for a CPU job, which has no model, `ollama_env` or `model_env` (R36).
     needs: Needs | None = None
+    # R37: the only hosts a CPU job may run on, by policy name; empty means any host with a share.
+    hosts: tuple[str, ...] = ()
 
     @property
     def ref(self) -> str:
