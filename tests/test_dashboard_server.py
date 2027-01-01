@@ -473,6 +473,15 @@ def test_only_the_warnings_and_the_refresh_problem_are_read_out_when_they_change
     assert "if (line.textContent !== words) line.textContent = words;" in page.SCRIPT
 
 
+def test_the_first_screen_is_the_glance_and_the_rest_is_folded_away() -> None:
+    """D-081: the bars, the job counts and the warnings are outside the closed Details; "All clear" waits for good data and no notice."""
+    first, _, folded = page.PAGE.partition("<details>\n")
+    assert all(f'id="{name}"' in first for name in ("notices", "clear", "summary"))
+    assert all(f'id="{name}"' in folded for name in ("scheduler", "key", "bands", "footer"))
+    assert '<p id="clear" hidden>' in first
+    assert 'getElementById("clear").hidden = !lastGood || !box.hidden;' in page.SCRIPT
+
+
 def test_the_warnings_box_is_off_the_page_while_it_is_empty() -> None:
     """An empty box that takes the keyboard's focus is a stop with nothing in it; both of its writers tidy it."""
     assert '<div id="notices" role="region"' in page.PAGE

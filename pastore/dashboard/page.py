@@ -16,7 +16,7 @@ PAGE = f"""<!DOCTYPE html>
 </head>
 <body>
 <header>
-<h1>pastore <em>slots, what was asked, what is really used</em></h1>
+<h1>pastore</h1>
 <p id="asof">Loading the first data.</p>
 <noscript><p>This page needs JavaScript to draw the data.</p></noscript>
 </header>
@@ -25,7 +25,10 @@ PAGE = f"""<!DOCTYPE html>
 <p id="problem" class="banner" role="status" hidden></p>
 <section id="warnings" class="banner" role="status" hidden></section>
 </div>
+<p id="clear" hidden>All clear</p>
 <section id="summary" aria-label="At a glance" hidden></section>
+<details>
+<summary>Details</summary>
 <p id="scheduler" hidden></p>
 <p id="key">
 <span><span class="swatch fill ask"></span>set aside by pastore, from estimates</span>
@@ -35,6 +38,7 @@ PAGE = f"""<!DOCTYPE html>
 </p>
 <main id="bands"></main>
 <footer id="footer"></footer>
+</details>
 </body>
 </html>
 """
@@ -441,15 +445,15 @@ function jobList(sources) {
 
 /* The server sends a warning as names and numbers; the words are here. A kind it does not know is still shown. */
 const WARNINGS = new Map([
-  ["scheduler-down", () => "pastore's scheduler is not running: no job starts, and jobs shown as running may have stopped."],
-  ["host-unreachable", (w) => `${w.host} does not answer: its figures below are old or missing.`],
-  ["source-stale", (w) => `Old figures: ${sourceName(w.name)} was not read again.`],
-  ["source-unread", (w) => `No figures: ${sourceName(w.name)} cannot be read.`],
-  ["group-stale", (w) => `Old figures: ${w.name} on ${w.host} was not read again.`],
-  ["group-unread", (w) => `No figures: ${w.name} on ${w.host} cannot be read.`],
-  ["job-over-ask", (w) => `Job ${w.name} on ${w.host} uses ${w.value} ${w.unit}, more than the ${w.limit} it asked for.`],
-  ["model-over-ask", (w) => `Model ${w.name} on ${w.host} uses ${w.value} ${w.unit}, more than the ${w.limit} expected of it.`],
-  ["job-waiting", (w) => `Job ${[w.name, w.model].filter(Boolean).join(", ")} has waited ${span(w.value)}, more than ${span(w.limit)}.`],
+  ["scheduler-down", () => "Scheduler stopped: no job starts."],
+  ["host-unreachable", (w) => `${w.host} does not answer.`],
+  ["source-stale", (w) => `Old figures: ${sourceName(w.name)}.`],
+  ["source-unread", (w) => `No figures: ${sourceName(w.name)}.`],
+  ["group-stale", (w) => `Old figures: ${w.name} on ${w.host}.`],
+  ["group-unread", (w) => `No figures: ${w.name} on ${w.host}.`],
+  ["job-over-ask", (w) => `${w.name}: uses ${w.value} ${w.unit}, asked for ${w.limit}.`],
+  ["model-over-ask", (w) => `${w.name}: uses ${w.value} ${w.unit}, expected ${w.limit}.`],
+  ["job-waiting", (w) => `${[w.name, w.model].filter(Boolean).join(", ")}: waiting ${span(w.value)}.`],
 ]);
 
 function warningText(warning) {
@@ -470,124 +474,97 @@ function tidyNotices() {
   const box = document.getElementById("notices");
   box.hidden = document.getElementById("problem").hidden && document.getElementById("warnings").hidden;
   const cue = box.querySelector(".cue");
+  document.getElementById("clear").hidden = !lastGood || !box.hidden;
   const more = !box.hidden && box.scrollHeight > box.clientHeight + 1;
   const words = more ? ": scroll this box to read them all" : "";
   if (cue && cue.textContent !== words) cue.textContent = words;
 }
 
-function stat(label, value, words) {
-  const extra = words ? [el("span", "note", `(${words})`)] : [];
-  return el("div", "stat", el("b", "", value), el("span", "label", label), ...extra);
-}
-
-function line(label, words) {
-  return el("p", "line", el("span", "label", label), words);
-}
-
-function named(label, jobs) {
-  const names = jobs.slice(0, 3).map((job) => (job.model ? `${job.ref} (${job.model})` : job.ref));
-  if (jobs.length > 3) names.push(`and ${jobs.length - 3} more`);
-  return line(label, names.join(", "));
-}
-
-function share(name, used, total, why) {
-  if (typeof used === "number" && total) return `${name} ${Math.round((100 * used) / total)}%`;
-  return `${name} ${DASH} (${why || "not measured"})`;
-}
-
-function machineLine(host) {
-  const { machine } = host;
-  const why = note(known(machine) ? 0 : null, machine);
-  const words = known(machine)
-    ? [
-        share("graphics memory", machine.vram_used_gib, machine.vram_total_gib),
-        share("CPUs", machine.cpus, machine.cpu_count, machine.cpus_note),
-        share("memory", machine.mem_used_gib, machine.mem_total_gib),
-      ].join(", ") + " in use"
-    : DASH;
-  return line(`All of ${host.host}`, why ? `${words} (${why})` : words);
-}
-
-function setAside(name, asked, used, unit, askStamp, useStamp) {
-  const words = (value, stamp) => {
-    const seen = shown(value, stamp);
-    return seen === null || seen === undefined ? DASH : `${seen}${unit}`;
-  };
-  return `${name} ${words(asked, askStamp)} set aside, ${words(used, useStamp)} used`;
-}
-
-/* pastore's own share of one machine, with the same sources as the bars below; a dash there is explained in its band. */
-function pastoreLine(name, gpu, cpu, jobs) {
-  const parts = [];
-  if (gpu) {
-    const asked = combine(gpu.real, jobs);
-    parts.push(setAside("graphics memory", gpu.ask.vram_gib, gpu.real.vram_gib, " GiB", asked, gpu.real));
+/* One resource of one machine: how full it is, and in the bar which part of that is pastore's work. */
+function gauge(name, ours, used, total, unit, stamp, words) {
+  const seen = total ? shown(used, stamp) : null;
+  const row = (figure, bar, small) =>
+    el("div", "gauge", el("span", "label", name), el("b", "", figure), bar, el("span", "note", small));
+  if (seen === null) return row(DASH, el("div", "bar unread"), note(null, stamp, words));
+  const width = (value) => `${Math.min(100, (100 * value) / total)}%`;
+  const part = Math.min(ours || 0, seen);
+  const bar = el("div", "bar");
+  for (const [kind, value] of [["real", part], ["rest", seen - part]]) {
+    if (value <= 0) continue;
+    const fill = el("div", `fill ${kind}`);
+    fill.style.width = width(value);
+    bar.append(fill);
   }
-  if (cpu && (cpu.capacity.cpus || cpu.capacity.mem_gib || cpu.running.length)) {
-    const used = combine(jobs, ...cpu.running.map((run) => run.real));
-    parts.push(setAside("CPUs", cpu.ask.cpus, cpu.real.cpus, "", jobs, used));
-    parts.push(setAside("memory", cpu.ask.mem_gib, cpu.real.mem_gib, " GiB", jobs, used));
-  } else if (cpu) {
-    parts.push("no CPU or memory share");
-  }
-  const words = parts.join("; ");
-  return line(`pastore on ${name}`, words.includes(DASH) ? `${words} (${DASH}: not read, see its band below)` : words);
+  const small = [`${seen} of ${total} ${unit}`, words, ours === null ? "pastore's part not read" : "", note(0, stamp)];
+  return row(`${Math.round((100 * seen) / total)}%`, bar, small.filter(Boolean).join(", "));
 }
 
-/* One total only when every front door was read; else a dash, with each machine's own count in words. */
-function requestsStat(hosts) {
-  const doors = hosts.filter((host) => host.calls);
-  const count = (host) => Object.values(host.calls.queued || {}).reduce((a, b) => a + b, 0);
-  const label = "Model requests waiting";
-  if (!doors.length) return stat(label, DASH, "no front door");
-  if (doors.every((host) => known(host.calls))) {
-    const total = doors.reduce((sum, host) => sum + count(host), 0);
-    return stat(label, total, note(0, combine(...doors.map((host) => host.calls))));
+function gpuGauge(gpu) {
+  const { machine, real, capacity } = gpu;
+  const models = shown(real.vram_gib, real);
+  if (models !== null && shown(machine.vram_used_gib, machine) === null) {
+    return gauge("GPU", models, models, capacity.vram_gib, "GiB", real, "models only");
   }
-  const each = doors.map((host) => {
-    if (!known(host.calls)) return `${host.host}: not read, ${note(null, host.calls)}`;
-    const old = note(0, host.calls);
-    return `${host.host}: ${count(host)}${old ? `, ${old}` : ""}`;
-  });
-  return stat(label, DASH, each.join("; "));
+  return gauge("GPU", models, machine.vram_used_gib, machine.vram_total_gib, "GiB", machine);
 }
 
-/* The few things to read first. A count from an unread source is a dash with the reason, never a zero. */
-function summary(snapshot, jobs, warnings) {
-  const hosts = snapshot.bands.flatMap((band) => band.hosts);
-  const waiting = snapshot.bands
-    .flatMap((band) => band.waiting || [])
-    .sort((a, b) => new Date(a.ready_since) - new Date(b.ready_since));
-  const running = hosts.flatMap((host) => host.running || []);
-  const other = snapshot.bands.flatMap((band) => band.other || []);
-  const count = (number) => (known(jobs) ? number : DASH);
-  const why = note(known(jobs) ? 0 : null, jobs);
-  const jobsWord = (number, word) => `${number === 1 && known(jobs) ? "Job" : "Jobs"} ${word}`;
-  const stats = [
-    stat(jobsWord(running.length, "running"), count(running.length), why),
-    stat(jobsWord(waiting.length, "waiting"), count(waiting.length), why),
+function panel(gpu, cpu, jobs) {
+  const { machine } = cpu;
+  const used = combine(jobs, ...cpu.running.map((run) => run.real));
+  return el(
+    "section",
+    "panel",
+    el("h2", "", cpu.host),
+    gpuGauge(gpu),
+    gauge("CPU", shown(cpu.real.cpus, used), machine.cpus, machine.cpu_count, "CPUs", machine, machine.cpus_note),
+    gauge("Memory", shown(cpu.real.mem_gib, used), machine.mem_used_gib, machine.mem_total_gib, "GiB", machine),
+  );
+}
+
+/* What a job asks for, in a few characters. A waiting model job asks per machine: the first known one is shown. */
+function askWords(ask) {
+  if ("cpus" in ask) return ask.cpus === null ? "" : `${ask.cpus} CPU, ${ask.mem_gib} GiB`;
+  const sizes = "vram_gib" in ask ? [ask.vram_gib] : Object.values(ask).map((there) => there.vram_gib);
+  const size = sizes.find((one) => typeof one === "number");
+  return size === undefined ? "" : `${size} GiB GPU`;
+}
+
+function tally(count, words, items) {
+  const rows = items.slice(0, 4).map(([name, ...facts]) =>
+    el("li", "", el("strong", "", name), el("span", "note", facts.filter(Boolean).join(" \u00b7 "))),
+  );
+  if (items.length > 4) rows.push(el("li", "note", `and ${items.length - 4} more`));
+  return el("section", "tally", el("h2", "", el("b", "", count), ` ${words}`), el("ul", "", ...rows));
+}
+
+/* The first screen: how full each machine is, and the jobs. A count that was not read is a dash, never a zero. */
+function glance(snapshot, jobs) {
+  const find = (id) => snapshot.bands.find((band) => band.id === id);
+  const [gpu, cpu] = [find("gpu"), find("cpu")];
+  const all = (pick) => [gpu, cpu].flatMap(pick);
+  const count = (list) => (known(jobs) ? list.length : DASH);
+  const age = (iso) => span(Math.max(0, Math.floor((new Date(snapshot.at) - new Date(iso)) / 60000)));
+  const running = all((band) => band.hosts.flatMap((host) => host.running));
+  const waiting = all((band) => band.waiting).sort((a, b) => new Date(a.ready_since) - new Date(b.ready_since));
+  const stuck = all((band) => band.other).filter((job) => job.status === "blocked" || job.status === "failed");
+  const calls = gpu.hosts.flatMap(({ calls }) => (calls && known(calls) ? Object.entries(calls.queued || {}) : []));
+  const queued = calls.filter(([, number]) => number > 0);
+  const tallies = [
+    tally(count(running), "running", running.map((run) => [run.ref, run.model, askWords(run.ask), run.host])),
+    tally(count(waiting), "waiting", waiting.map((job) => [job.ref, job.model, askWords(job.ask), age(job.ready_since)])),
   ];
-  const lines = [];
-  if (known(jobs)) {
-    for (const status of ["blocked", "failed"]) {
-      const stuck = other.filter((job) => job.status === status);
-      if (stuck.length) stats.push(stat(jobsWord(stuck.length, status), stuck.length, why));
-      if (stuck.length) lines.push(named(`${status[0].toUpperCase()}${status.slice(1)}`, stuck));
-    }
-    if (running.length) lines.unshift(named("Running", running));
-    if (waiting.length) lines.push(named("Waiting longest", waiting));
-    const minutes = waiting.length ? Math.floor((new Date(snapshot.at) - new Date(waiting[0].ready_since)) / 60000) : -1;
-    if (minutes >= 0) stats.push(stat("Longest job wait", span(minutes), why));
+  if (stuck.length) tallies.push(tally(stuck.length, "stuck", stuck.map((job) => [job.ref, job.model, job.status])));
+  if (queued.length) {
+    const total = queued.reduce((sum, [, number]) => sum + number, 0);
+    tallies.push(tally(total, "model calls waiting", queued.map(([level, number]) => [LEVELS.get(level) || level, `${number}`])));
   }
-  stats.push(requestsStat(snapshot.bands.flatMap((band) => (band.id === "gpu" ? band.hosts : []))));
-  if (!warnings.length) stats.push(stat("Warnings", 0));
-  const hostsOf = (id) => (snapshot.bands.find((band) => band.id === id) || { hosts: [] }).hosts;
-  const machines = (snapshot.bands.find((band) => band.hosts.some((host) => host.machine)) || { hosts: [] }).hosts;
-  for (const host of machines) {
-    const same = (one) => one.host === host.host;
-    lines.push(pastoreLine(host.host, hostsOf("gpu").find(same), hostsOf("cpu").find(same), jobs), machineLine(host));
-  }
-  return [el("div", "stats", ...stats), ...lines];
+  const panels = cpu.hosts.map((host) => panel(gpu.hosts.find((one) => one.host === host.host), host, jobs));
+  const swatch = (kind, words) => el("span", "", el("span", `swatch fill ${kind}`), words);
+  return [
+    el("div", "hosts", ...panels),
+    el("p", "legend", swatch("real", "pastore's work"), swatch("rest", "everything else")),
+    el("div", "tallies", ...tallies),
+  ];
 }
 
 /* Builds everything before it replaces anything, so a snapshot it cannot draw leaves the last drawing in place. */
@@ -600,7 +577,7 @@ function draw(snapshot) {
   const foot = footer(snapshot, jobs);
   const warnings = snapshot.warnings || [];
   const strip = warningStrip(warnings);
-  const stats = summary(snapshot, jobs, warnings);
+  const first = glance(snapshot, jobs);
   document.getElementById("bands").replaceChildren(...bands);
   document.getElementById("footer").replaceChildren(foot);
   const said = JSON.stringify(warnings);
@@ -610,12 +587,12 @@ function draw(snapshot) {
     document.getElementById("warnings").hidden = !warnings.length;
   }
   tidyNotices();
-  document.getElementById("summary").replaceChildren(...stats);
+  document.getElementById("summary").replaceChildren(...first);
   document.getElementById("summary").hidden = false;
   document.getElementById("sample").hidden = !snapshot.sample;
   showScheduler(snapshot.dispatcher);
   document.getElementById("asof").textContent =
-    `Data from ${when(snapshot.at, true)}, ${warnings.length ? "" : "no warnings, "}view only, refreshed every ${POLL_MS / 1000} seconds.`;
+    `Updated ${when(snapshot.at, true)}`;
 }
 
 function showScheduler(dispatcher) {
@@ -705,6 +682,7 @@ STYLE = """@font-face {
   --accent: #c8a96e;
   --red: #a8321f;
   --machine: #72726d;
+  --rest: #b4b4ab;
   --serif: "DM Serif Display", Georgia, serif;
 }
 @media (prefers-color-scheme: dark) {
@@ -717,6 +695,7 @@ STYLE = """@font-face {
     --forest: #8fb89d;
     --red: #ff8a78;
     --machine: #969992;
+    --rest: #5b5f57;
   }
 }
 * { box-sizing: border-box; }
@@ -730,7 +709,7 @@ body {
 }
 b, strong, h1, h3, th { font-weight: 600; }
 p { margin: 0.25rem 0; }
-h4, th, dt, td::before, .stat .label, .line .label, #warnings h2 {
+h4, th, dt, td::before {
   font-size: 0.71875rem;
   font-weight: 600;
   letter-spacing: 0.11em;
@@ -746,13 +725,38 @@ header {
   border-bottom: 1px solid var(--line);
 }
 h1 { font-size: 1.25rem; margin: 0; }
-h1 em, .sample { font-family: var(--serif); font-style: italic; font-weight: 400; color: var(--forest); }
+.sample, #clear { font-family: var(--serif); font-style: italic; font-weight: 400; color: var(--forest); }
 #asof { margin: 0 0 0 auto; font-size: 0.8125rem; color: var(--muted); }
-#summary { margin-top: 1.5rem; padding: 0.625rem 0; border-top: 2px solid var(--text); border-bottom: 1px solid var(--line); }
-.stats { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.375rem 2.5rem; margin-bottom: 0.375rem; }
-.line { display: grid; grid-template-columns: 13.5rem minmax(0, 1fr); gap: 0 0.75rem; align-items: baseline; margin: 0.125rem 0; overflow-wrap: anywhere; }
-.stat { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 0 0.5rem; }
-.stat b { font: 400 1.75rem/1.1 var(--serif); font-variant-numeric: tabular-nums; }
+#clear { margin: 1rem 0 0; font-size: 2rem; line-height: 1.2; }
+#summary > .hosts { margin-top: 1rem; }
+.gauge {
+  display: grid;
+  grid-template-columns: 5.5rem minmax(0, 1fr) 5.5rem;
+  gap: 0 1rem;
+  align-items: center;
+  margin: 0.75rem 0;
+}
+.gauge .label { font-size: 1.125rem; font-weight: 600; }
+.gauge b { grid-column: 3; text-align: right; font: 400 2.25rem/1 var(--serif); font-variant-numeric: tabular-nums; }
+.gauge .bar { grid-column: 2; grid-row: 1; display: flex; gap: 2px; height: 1.5rem; }
+.gauge .bar.unread { height: 0; }
+.gauge .note { grid-column: 2 / -1; }
+.legend { display: flex; gap: 0.25rem 1.75rem; margin: 0.25rem 0 0; font-size: 0.8125rem; color: var(--muted); }
+.tallies {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(13rem, 100%), 1fr));
+  gap: 1rem 2.75rem;
+  margin-top: 1.25rem;
+  padding-top: 1rem;
+  border-top: 2px solid var(--text);
+}
+.tally h2 { margin: 0 0 0.25rem; font-size: 1.375rem; }
+.tally b { font-weight: 400; font-size: 2.25rem; font-variant-numeric: tabular-nums; }
+.tally ul { list-style: none; margin: 0; padding: 0; }
+.tally li { margin: 0.375rem 0; overflow-wrap: anywhere; }
+.tally li .note { display: block; }
+details { margin-top: 1.5rem; border-top: 1px solid var(--line); }
+summary { padding: 0.75rem 0; color: var(--muted); font-weight: 600; cursor: pointer; }
 #scheduler, #key { margin: 0.625rem 0 0; font-size: 0.8125rem; color: var(--muted); }
 #key { display: flex; flex-wrap: wrap; gap: 0.25rem 1.75rem; }
 .swatch { display: inline-block; width: 1.5rem; height: 0.625rem; margin-right: 0.5rem; }
@@ -778,7 +782,7 @@ h4 { margin: 1.25rem 0 0.125rem; }
 @media (max-width: 40rem) {
   body { padding: 0 1.125rem 2.5rem; }
   header { padding: 0.875rem 0; }
-  .line { grid-template-columns: 1fr; }
+  .gauge { grid-template-columns: 4.5rem minmax(0, 1fr) 4.5rem; gap: 0 0.5rem; margin: 0.5rem 0; }
   #asof { margin-left: 0; }
   .meter { grid-template-columns: 1fr auto; gap: 0.125rem 0.75rem; }
   .meter .bar { grid-column: 1 / -1; grid-row: 2; }
@@ -787,7 +791,9 @@ h4 { margin: 1.25rem 0 0.125rem; }
 .bar { height: 0.625rem; background: var(--track); border-radius: 2px; overflow: hidden; }
 .bar.unread { height: 0; background: none; border-top: 1px dashed var(--muted); }
 .fill { --ink: var(--forest); height: 100%; border-radius: 0 2px 2px 0; background: var(--ink); }
+.swatch.fill { height: 0.75rem; vertical-align: -0.0625rem; }
 .fill.machine { --ink: var(--machine); }
+.fill.rest { --ink: var(--rest); }
 .fill.over { --ink: var(--red); }
 .fill.ask {
   background: repeating-linear-gradient(135deg, var(--ink) 0 2px, transparent 2px 6px);
@@ -822,7 +828,7 @@ dd { margin: 0; overflow-wrap: anywhere; }
 #notices { position: sticky; top: 0; z-index: 1; max-height: 30vh; overflow-y: auto; background: var(--bg); }
 #notices:focus-visible { outline: 2px solid var(--forest); outline-offset: -2px; }
 #warnings { box-shadow: 0 1px 0 var(--line); }
-#warnings h2 { margin: 0; font-family: inherit; line-height: 1.5; }
+#warnings h2 { margin: 0; color: var(--red); }
 #warnings ul { list-style: none; margin: 0.125rem 0 0; padding: 0; font-weight: 400; overflow-wrap: anywhere; }
 #warnings li { margin: 0.125rem 0; }
 .sample { font-size: 1.25rem; }
