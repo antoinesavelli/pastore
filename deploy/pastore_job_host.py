@@ -33,10 +33,12 @@ REFUSED, NOT_WHOLE, NO_RUN, NOT_STARTED, NO_LIMITS, NOT_STOPPED = 64, 65, 66, 69
 CGROUP = Path("/sys/fs/cgroup")
 MEMINFO = Path("/proc/meminfo")
 RUNNING = ("active", "activating", "deactivating", "reloading")
-# Runs first, inside the job's limits: drop the way to the user's systemd (as on the workstation, R36),
-# install the locked dependencies out of uv's cache, then become the job.
+# Runs first, inside the job's limits: drop the way to the user's systemd (as on the workstation, R36), go to the
+# job's folder and take its environment (the words up to `--`), install the locked dependencies out of uv's cache,
+# then become the job. Folder and environment are the job's alone: what systemd runs at the end has neither.
 PRELUDE = (
-    "unset XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS; src=$1; shift; "
+    'unset XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS; src=$1; cd "$2" || exit 1; shift 2; '
+    'while [ "$1" != -- ]; do export "$1"; shift; done; shift; '
     'if [ -f "$src/uv.lock" ]; then (cd "$src" && uv sync --frozen) >&2 || exit 125; fi; '
     'exec "$@"'
 )
@@ -185,14 +187,14 @@ def _how_it_ended(folder: Path) -> str:
     """The run's line from what systemd wrote as its service ended; empty while there is nothing. A service something else stopped (a shutdown of this host) did not end by itself, whatever code the job gave: it is lost."""
     try:
         result, how, status = (folder / "end").read_text().split()
-        cut = (folder / "cut").read_text().strip() if (folder / "cut").exists() else ""
+        cut = (folder / "cut").read_text().strip() if (folder / "cut").exists() else None
     except (OSError, ValueError):
         return ""
-    if cut == "success":
+    if cut is not None and cut not in ("timeout", "oom-kill"):  # an empty one is from a full disk
         return "state=lost"
     if how != "exited":  # a signal, by its name
         return f"state=exited code={128 + getattr(signal, f'SIG{status}', 0)} result={result}"
-    if result == "timeout" and not cut:
+    if result == "timeout" and cut is None:
         result = "success"  # the job had ended: only what it left running had to be killed
     return f"state=exited code={status} result={result}"
 
@@ -272,19 +274,17 @@ def _unpack(source: BinaryIO, into: Path) -> Job:
 
 
 def _hook(script: str, folder: Path) -> str:
-    """A command line for a service property: sh runs `script` with the run's folder as `$1`; systemd takes the quotes off and leaves each `$` to sh."""
+    """A command line for a service property: sh runs `script` with the run's folder as `$1`. The `:` has systemd leave each `$` to sh; a `$$` would not do, as systemd doubles it again in the unit file it reads at a `daemon-reload`."""
     quoted = [
-        '"' + word.replace("\\", "\\\\").replace('"', '\\"').replace("$", "$$") + '"'
-        for word in (script, str(folder))
+        '"' + word.replace("\\", "\\\\").replace('"', '\\"') + '"' for word in (script, str(folder))
     ]
-    return f"/bin/sh -c {quoted[0]} sh {quoted[1]}"
+    return f":/bin/sh -c {quoted[0]} sh {quoted[1]}"
 
 
 def unit_argv(run_id: str, folder: Path, job: Job) -> list[str]:
     """The transient user service of one run: in the slice, under its own CPU and memory limits with no swap, at the lowest CPU priority, ended by systemd past its time limit. Once the job's own process ends, systemd kills what it left running and then writes how it ended into the run's folder. The job's words reach it as they were sent, `$` included."""
     src = folder / "src"
     env = {
-        "PATH": f"{Path.home()}/.local/bin:/usr/local/bin:/usr/bin:/bin",
         **job.env,
         "PASTORE_RUN_DIR": str(folder / "out"),
         "CUDA_VISIBLE_DEVICES": "",
@@ -310,15 +310,18 @@ def unit_argv(run_id: str, folder: Path, job: Job) -> list[str]:
         f"--unit={_unit(run_id)}",
         f"--slice={SLICE}",
         "--expand-environment=no",
-        f"--working-directory={src / job.cwd}",
+        f"--working-directory={folder}",
         *(word for item in properties for word in ("-p", item)),
-        *(f"--setenv={name}={value}" for name, value in env.items()),
+        f"--setenv=PATH={Path.home()}/.local/bin:/usr/local/bin:/usr/bin:/bin",
         "--",
         "/bin/sh",
         "-c",
         PRELUDE,
         "sh",
         str(src),
+        str(src / job.cwd),
+        *(f"{name}={value}" for name, value in env.items()),
+        "--",
         *job.argv,
     ]
 

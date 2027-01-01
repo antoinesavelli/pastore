@@ -52,7 +52,7 @@ FAKE_HEAD = (
     "    log.write(json.dumps([Path(sys.argv[0]).name, *args]) + '\\n')\n"
 )
 # Runs the command at once, then the service's ExecStopPost, and keeps a service that failed, as systemd does (one
-# that ended well is gone); FAKE_SYSTEMD_MODE=hold leaves it "running" and never runs it, =refuse fails as
+# that ended well is gone) and with the service's own environment over what it says of the end; FAKE_SYSTEMD_MODE=hold leaves it "running" and never runs it, =refuse fails as
 # systemd-run would, =late fails so after the service started;
 # FAKE_START_S makes it take that many seconds first, as a busy systemd would.
 FAKE_SYSTEMD_RUN = FAKE_HEAD + (
@@ -76,14 +76,15 @@ FAKE_SYSTEMD_RUN = FAKE_HEAD + (
     "if mode == 'run':\n"
     "    with open(props['StandardOutput'].removeprefix('file:'), 'wb') as out, open(props['StandardError'].removeprefix('file:'), 'wb') as err:\n"
     "        code = subprocess.run(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err).returncode\n"
-    "    env |= {'SERVICE_RESULT': 'exit-code' if code else 'success', 'EXIT_CODE': 'exited', 'EXIT_STATUS': str(code)}\n"
-    "    subprocess.run(shlex.split(props['ExecStopPost'].replace('$$', '$')), env=env, check=True)\n"
+    "    env = {'SERVICE_RESULT': 'exit-code' if code else 'success', 'EXIT_CODE': 'exited', 'EXIT_STATUS': str(code)} | env\n"
+    "    subprocess.run(shlex.split(props['ExecStopPost'].removeprefix(':')), cwd=cwd, env=env, check=True)\n"
     "    if code:\n"
     "        kept.write_text(json.dumps({'ActiveState': 'failed'}))\n"
 )
 # `show` prints the kept state, or what systemd says of a unit it does not have; `stop` ends an active
 # one and `reset-failed` drops a failed one, as systemd does for a transient unit. The slice is shown
 # from the file `slice`, or, without it, as the limitless one systemd makes up for a slice it has no file for.
+# With a file `ends-when-shown` (a run's folder in it) the service ends, and writes so, as it is shown.
 # FAKE_STOP_S makes a stop take that many seconds; FAKE_STOP_FAILS makes it fail and change nothing.
 FAKE_SYSTEMCTL = FAKE_HEAD + (
     "assert args[0] == '--user', args\n"
@@ -99,6 +100,10 @@ FAKE_SYSTEMCTL = FAKE_HEAD + (
     "kept = state / (unit + '.json')\n"
     "gone = {'ActiveState': 'inactive'}\n"
     "shown = json.loads(kept.read_text()) if kept.exists() else gone\n"
+    "ending = state / 'ends-when-shown'\n"
+    "if verb == 'show' and ending.exists():\n"
+    "    Path(ending.read_text(), 'end').write_text('success exited 0\\n')\n"
+    "    shown = gone\n"
     "if verb == 'show':\n"
     "    print(''.join(f'{k}={v}\\n' for k, v in shown.items()), end='')\n"
     "elif (verb, shown['ActiveState']) in (('stop', 'active'), ('reset-failed', 'failed')):\n"

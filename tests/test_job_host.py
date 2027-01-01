@@ -56,7 +56,7 @@ def test_invariant_a_job_on_a_second_host_runs_under_its_limits_in_the_jobs_slic
         f"--unit={UNIT}",
         "--slice=pastorejobs.slice",
         "--expand-environment=no",
-        f"--working-directory={folder / 'src'}",
+        f"--working-directory={folder}",
     ]
     assert "--scope" not in options  # a service: it outlives the ssh call that started it
     properties = [options[i + 1] for i, o in enumerate(options) if o == "-p"]
@@ -71,13 +71,18 @@ def test_invariant_a_job_on_a_second_host_runs_under_its_limits_in_the_jobs_slic
         "TimeoutStopSec=10",
         f"StandardOutput=file:{folder / 'stdout.log'}",
         f"StandardError=file:{folder / 'stderr.log'}",
-        f'ExecStop=/bin/sh -c "[ -z \\"$$MAINPID\\" ] || echo \\"$$SERVICE_RESULT\\" > \\"$$1/cut\\"" sh "{folder}"',
-        'ExecStopPost=/bin/sh -c "echo \\"$$SERVICE_RESULT $$EXIT_CODE $$EXIT_STATUS\\" > \\"$$1/end.part\\"'
-        f' && mv \\"$$1/end.part\\" \\"$$1/end\\"" sh "{folder}"',
+        f'ExecStop=:/bin/sh -c "[ -z \\"$MAINPID\\" ] || echo \\"$SERVICE_RESULT\\" > \\"$1/cut\\"" sh "{folder}"',
+        'ExecStopPost=:/bin/sh -c "echo \\"$SERVICE_RESULT $EXIT_CODE $EXIT_STATUS\\" > \\"$1/end.part\\"'
+        f' && mv \\"$1/end.part\\" \\"$1/end\\"" sh "{folder}"',
     ]
     assert command[:2] == ["/bin/sh", "-c"] and command[3:] == [
         "sh",
         str(folder / "src"),
+        str(folder / "src"),
+        "GREETING=hello",
+        f"PASTORE_RUN_DIR={folder / 'out'}",
+        "CUDA_VISIBLE_DEVICES=",
+        "--",
         "./job.sh",
         "one",
     ]
@@ -167,12 +172,46 @@ def test_status_of_a_service_that_wrote_no_end_is_what_systemd_says(
     assert there.call(f"status {RUN}").stdout.decode() == line + "\n"
 
 
+def test_a_note_of_a_stop_that_a_full_disk_left_empty_is_never_an_end_of_the_jobs_own(
+    tmp_path: Path,
+) -> None:
+    for end in ("success exited 0", "timeout exited 0"):
+        there = started(tmp_path / end, FAKE_SYSTEMD_MODE="hold")
+        there.ended(RUN, end)
+        (there.runs / RUN / "cut").touch()
+        assert there.call(f"status {RUN}").stdout.decode() == "state=lost\n"
+
+
+def test_a_service_that_ends_while_its_state_is_read_is_not_lost(tmp_path: Path) -> None:
+    """The state is read before the record: the other way round, a run that ends between the two is gone with no record seen."""
+    there = started(tmp_path, FAKE_SYSTEMD_MODE="hold")
+    (there.systemd / "ends-when-shown").write_text(str(there.runs / RUN))
+    assert there.call(f"status {RUN}").stdout.decode() == ENDED
+
+
+@pytest.mark.parametrize(
+    ("body", "env"),
+    [
+        ('rm -r "$PWD"; exit 0\n', {}),
+        ("exit 0\n", {"EXIT_STATUS": "7", "EXIT_CODE": "0", "SERVICE_RESULT": "x", "MAINPID": "5"}),
+        ("exit 0\n", {"PATH": "/nowhere"}),
+    ],
+)
+def test_what_a_job_does_to_its_folder_and_environment_does_not_reach_the_record_of_its_end(
+    tmp_path: Path, body: str, env: dict[str, str]
+) -> None:
+    there = JobHost(tmp_path)
+    files = {"sub/job.sh": "#!/bin/sh\n" + body}
+    job = JOB | {"env": env, "cwd": "sub"}
+    assert there.call(f"start {RUN}", bundle(files, job)).stdout.decode() == ENDED
+
+
 def test_a_stop_notes_why_only_while_the_jobs_own_process_is_there(tmp_path: Path) -> None:
     """The ExecStop line as systemd runs it: with a main process it writes the result so far, without one (the job ended by itself) nothing."""
     there = started(tmp_path)
     (argv,) = there.calls("systemd-run")
     (line,) = [word.removeprefix("ExecStop=") for word in argv if word.startswith("ExecStop=")]
-    hook, cut = shlex.split(line.replace("$$", "$")), there.runs / RUN / "cut"
+    hook, cut = shlex.split(line.removeprefix(":")), there.runs / RUN / "cut"
     subprocess.run(hook, env={"SERVICE_RESULT": "success"}, check=True)
     assert not cut.exists()
     subprocess.run(hook, env={"SERVICE_RESULT": "timeout", "MAINPID": "9"}, check=True)
