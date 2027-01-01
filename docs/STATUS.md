@@ -1,6 +1,7 @@
 # pastore: status
 
-**Stage: in use.** Detail: "Where it stands" below.
+**Stage: in use.** Runs on both machines. Background jobs on the executor and the dashboard page are built, but not installed.
+**Waiting on owner:** install the dashboard and the executor's background jobs, or say not yet.
 **Stage history:** design 2026-10-24; building 2026-10-25; in use 2026-10-31
 
 Public status. Edit in place; decisions are in `docs/DECISIONS.md`, the spec in `docs/DESIGN.md`. The owner keeps an
