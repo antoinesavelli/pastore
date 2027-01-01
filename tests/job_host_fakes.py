@@ -51,9 +51,9 @@ FAKE_HEAD = (
     "with (state / 'calls.log').open('a') as log:\n"
     "    log.write(json.dumps([Path(sys.argv[0]).name, *args]) + '\\n')\n"
 )
-# Runs the command at once, then the service's ExecStopPost, and keeps a service that failed, as systemd does (one
-# that ended well is gone) and with the service's own environment over what it says of the end; FAKE_SYSTEMD_MODE=hold leaves it "running" and never runs it, =refuse fails as
-# systemd-run would, =late fails so after the service started;
+# Runs the command at once, then the service's ExecStopPost, with the service's own environment over what it says of
+# the end, and keeps a service that failed, as systemd does (one that ended well is gone); FAKE_SYSTEMD_MODE=hold
+# leaves it "running" and never runs it, =refuse fails as systemd-run would, =late fails so after the service started;
 # FAKE_START_S makes it take that many seconds first, as a busy systemd would.
 FAKE_SYSTEMD_RUN = FAKE_HEAD + (
     "cut = args.index('--')\n"
