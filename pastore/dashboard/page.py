@@ -21,7 +21,7 @@ PAGE = f"""<!DOCTYPE html>
 <noscript><p>This page needs JavaScript to draw the data.</p></noscript>
 </header>
 <p id="sample" class="banner sample" hidden>{SAMPLE_DATA}</p>
-<div id="notices" role="region" aria-label="Warnings and refresh problems" tabindex="0">
+<div id="notices" role="region" aria-label="Warnings and refresh problems" tabindex="0" hidden>
 <p id="problem" class="banner" role="status" hidden></p>
 <section id="warnings" class="banner" role="status" hidden></section>
 </div>
@@ -193,12 +193,12 @@ function frontDoor(calls, host) {
   return el("section", "listing", el("h4", "", title), facts(pairs));
 }
 
-/* What the loaded models were estimated at, when pastore now counts more than that; empty otherwise or when not known. */
+/* What the loaded models were estimated at, when pastore now counts something else; empty otherwise or when not known. */
 function estimated(host) {
   const parts = host.models.map((model) => model.estimate_gib);
   if (!known(host.real) || !parts.length || parts.some((one) => typeof one !== "number")) return "";
   const sum = Math.round(10 * parts.reduce((a, b) => a + b, 0)) / 10;
-  return sum < host.ask.vram_gib ? `estimated before loading: ${sum} GiB` : "";
+  return sum !== host.ask.vram_gib ? `estimated before loading: ${sum} GiB` : "";
 }
 
 function cardLine(host) {
@@ -276,12 +276,12 @@ function shareMeters(host, jobs) {
   }
   const used = combine(jobs, ...running.map((run) => run.real));
   const waitsFor = running.map((run) => run.real.cpus_note).find(Boolean);
-  const why = "one job's ask is not known";
+  const why = "what one job asks for is not known";
   return [
     el("p", "", `pastore's share: ${capacity.cpus} CPUs and ${capacity.mem_gib} GiB of memory`),
-    meter("ask", "CPUs asked", ask.cpus, capacity.cpus, "CPUs", jobs, why),
+    meter("ask", "CPUs set aside", ask.cpus, capacity.cpus, "CPUs", jobs, why),
     meter("real", "CPUs really used", real.cpus, capacity.cpus, "CPUs", used, waitsFor),
-    meter("ask", "Memory asked", ask.mem_gib, capacity.mem_gib, "GiB", jobs, why),
+    meter("ask", "Memory set aside", ask.mem_gib, capacity.mem_gib, "GiB", jobs, why),
     meter("real", "Memory really used", real.mem_gib, capacity.mem_gib, "GiB", used),
   ];
 }
@@ -306,7 +306,7 @@ function cpuCard(host, jobs, now) {
       `CPU jobs running on ${host.host}`,
       jobs,
       "none running",
-      ["Job", "Running since", "Asked", "Really used"],
+      ["Job", "Running since", "Set aside", "Really used"],
       running,
     ),
   );
@@ -344,7 +344,7 @@ function lists(band, jobs, now, asked) {
       "Waiting jobs, waiting longest first",
       jobs,
       "none waiting",
-      [...columns, "Waiting since", "Asked"],
+      [...columns, "Waiting since", "Asks for"],
       waiting,
     ),
     listing("Other jobs", jobs, "none", [...columns, "Status"], other),
@@ -462,7 +462,17 @@ function warningStrip(warnings) {
     el("li", "", ...(warning.new ? [el("strong", "", "New: ")] : []), warningText(warning)),
   );
   const count = warnings.length === 1 ? "1 warning" : `${warnings.length} warnings`;
-  return [el("h2", "", count), el("ul", "", ...items)];
+  return [el("h2", "", count, el("span", "cue", "")), el("ul", "", ...items)];
+}
+
+/* The box leaves the page while it is empty, and says so while it holds more than it shows. */
+function tidyNotices() {
+  const box = document.getElementById("notices");
+  box.hidden = document.getElementById("problem").hidden && document.getElementById("warnings").hidden;
+  const cue = box.querySelector(".cue");
+  const more = !box.hidden && box.scrollHeight > box.clientHeight + 1;
+  const words = more ? ": scroll this box to read them all" : "";
+  if (cue && cue.textContent !== words) cue.textContent = words;
 }
 
 function stat(label, value, words) {
@@ -480,19 +490,48 @@ function named(label, jobs) {
   return line(label, names.join(", "));
 }
 
-function percent(used, total) {
-  return typeof used === "number" && total ? `${Math.round((100 * used) / total)}%` : DASH;
+function share(name, used, total, why) {
+  if (typeof used === "number" && total) return `${name} ${Math.round((100 * used) / total)}%`;
+  return `${name} ${DASH} (${why || "not measured"})`;
 }
 
 function machineLine(host) {
   const { machine } = host;
   const why = note(known(machine) ? 0 : null, machine);
   const words = known(machine)
-    ? `graphics memory ${percent(machine.vram_used_gib, machine.vram_total_gib)}, ` +
-      `CPUs ${percent(machine.cpus, machine.cpu_count)}, ` +
-      `memory ${percent(machine.mem_used_gib, machine.mem_total_gib)} in use`
+    ? [
+        share("graphics memory", machine.vram_used_gib, machine.vram_total_gib),
+        share("CPUs", machine.cpus, machine.cpu_count, machine.cpus_note),
+        share("memory", machine.mem_used_gib, machine.mem_total_gib),
+      ].join(", ") + " in use"
     : DASH;
   return line(`All of ${host.host}`, why ? `${words} (${why})` : words);
+}
+
+function setAside(name, asked, used, unit, askStamp, useStamp) {
+  const words = (value, stamp) => {
+    const seen = shown(value, stamp);
+    return seen === null || seen === undefined ? DASH : `${seen}${unit}`;
+  };
+  return `${name} ${words(asked, askStamp)} set aside, ${words(used, useStamp)} used`;
+}
+
+/* pastore's own share of one machine, with the same sources as the bars below; a dash there is explained in its band. */
+function pastoreLine(name, gpu, cpu, jobs) {
+  const parts = [];
+  if (gpu) {
+    const asked = combine(gpu.real, jobs);
+    parts.push(setAside("graphics memory", gpu.ask.vram_gib, gpu.real.vram_gib, " GiB", asked, gpu.real));
+  }
+  if (cpu && (cpu.capacity.cpus || cpu.capacity.mem_gib || cpu.running.length)) {
+    const used = combine(jobs, ...cpu.running.map((run) => run.real));
+    parts.push(setAside("CPUs", cpu.ask.cpus, cpu.real.cpus, "", jobs, used));
+    parts.push(setAside("memory", cpu.ask.mem_gib, cpu.real.mem_gib, " GiB", jobs, used));
+  } else if (cpu) {
+    parts.push("no CPU or memory share");
+  }
+  const words = parts.join("; ");
+  return line(`pastore on ${name}`, words.includes(DASH) ? `${words} (${DASH}: not read, see its band below)` : words);
 }
 
 /* One total only when every front door was read; else a dash, with each machine's own count in words. */
@@ -505,8 +544,12 @@ function requestsStat(hosts) {
     const total = doors.reduce((sum, host) => sum + count(host), 0);
     return stat(label, total, note(0, combine(...doors.map((host) => host.calls))));
   }
-  const each = doors.map((host) => `${host.host}: ${known(host.calls) ? count(host) : "not read"}`);
-  return stat(label, DASH, each.join(", "));
+  const each = doors.map((host) => {
+    if (!known(host.calls)) return `${host.host}: not read, ${note(null, host.calls)}`;
+    const old = note(0, host.calls);
+    return `${host.host}: ${count(host)}${old ? `, ${old}` : ""}`;
+  });
+  return stat(label, DASH, each.join("; "));
 }
 
 /* The few things to read first. A count from an unread source is a dash with the reason, never a zero. */
@@ -536,10 +579,15 @@ function summary(snapshot, jobs, warnings) {
     const minutes = waiting.length ? Math.floor((new Date(snapshot.at) - new Date(waiting[0].ready_since)) / 60000) : -1;
     if (minutes >= 0) stats.push(stat("Longest job wait", span(minutes), why));
   }
-  stats.push(requestsStat((snapshot.bands.find((band) => band.id === "gpu") || { hosts: [] }).hosts));
+  stats.push(requestsStat(snapshot.bands.flatMap((band) => (band.id === "gpu" ? band.hosts : []))));
   if (!warnings.length) stats.push(stat("Warnings", 0));
+  const hostsOf = (id) => (snapshot.bands.find((band) => band.id === id) || { hosts: [] }).hosts;
   const machines = (snapshot.bands.find((band) => band.hosts.some((host) => host.machine)) || { hosts: [] }).hosts;
-  return [el("div", "stats", ...stats), ...lines, ...machines.map(machineLine)];
+  for (const host of machines) {
+    const same = (one) => one.host === host.host;
+    lines.push(pastoreLine(host.host, hostsOf("gpu").find(same), hostsOf("cpu").find(same), jobs), machineLine(host));
+  }
+  return [el("div", "stats", ...stats), ...lines];
 }
 
 /* Builds everything before it replaces anything, so a snapshot it cannot draw leaves the last drawing in place. */
@@ -560,9 +608,8 @@ function draw(snapshot) {
     lastWarnings = said;
     document.getElementById("warnings").replaceChildren(...strip);
     document.getElementById("warnings").hidden = !warnings.length;
-    const box = document.getElementById("notices");
-    if (box.scrollHeight > box.clientHeight + 1) strip[0].append(": scroll this box to read them all");
   }
+  tidyNotices();
   document.getElementById("summary").replaceChildren(...stats);
   document.getElementById("summary").hidden = false;
   document.getElementById("sample").hidden = !snapshot.sample;
@@ -596,6 +643,7 @@ function showProblem(reason) {
   const words = reason ? `Cannot refresh: ${reason}. ${shownData}` : "";
   if (line.textContent !== words) line.textContent = words;
   line.hidden = !reason;
+  tidyNotices();
 }
 
 async function fetchSnapshot() {
@@ -617,6 +665,7 @@ async function poll() {
   setTimeout(poll, POLL_MS);
 }
 
+window.addEventListener("resize", tidyNotices);
 poll();
 """
 
@@ -703,12 +752,12 @@ h1 em, .sample { font-family: var(--serif); font-style: italic; font-weight: 400
 #summary { margin-top: 1.5rem; padding: 0.625rem 0; border-top: 2px solid var(--text); border-bottom: 1px solid var(--line); }
 .stats { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.375rem 2.5rem; margin-bottom: 0.375rem; }
 .line { margin: 0.125rem 0; overflow-wrap: anywhere; }
-.line .label { display: inline-block; min-width: 10.5rem; margin-right: 0.75rem; }
+.line .label { display: inline-block; min-width: 13.5rem; margin-right: 0.75rem; }
 .stat { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 0 0.5rem; }
 .stat b { font: 400 1.75rem/1.1 var(--serif); font-variant-numeric: tabular-nums; }
 #scheduler, #key { margin: 0.625rem 0 0; font-size: 0.8125rem; color: var(--muted); }
 #key { display: flex; flex-wrap: wrap; gap: 0.25rem 1.75rem; }
-.swatch { display: inline-block; width: 1.5rem; height: 0.5rem; margin-right: 0.5rem; }
+.swatch { display: inline-block; width: 1.5rem; height: 0.625rem; margin-right: 0.5rem; }
 .band, footer { margin-top: 2.25rem; padding-top: 0.75rem; border-top: 2px solid var(--text); }
 h2 { font: 400 1.625rem/1.2 var(--serif); margin: 0 0 0.75rem; }
 h3 { font-size: 1.125rem; margin: 0 0 0.5rem; padding-bottom: 0.375rem; border-bottom: 1px solid var(--line); }
@@ -722,11 +771,12 @@ h4 { margin: 1.25rem 0 0.125rem; }
 .card { min-width: 0; overflow-x: auto; padding-bottom: 1.5rem; }
 .meter {
   display: grid;
-  grid-template-columns: 13rem minmax(5rem, 1fr) 11.5rem;
-  gap: 0.75rem;
+  grid-template-columns: minmax(0, 13rem) minmax(5rem, 1fr) minmax(0, 11.5rem);
+  gap: 0 0.75rem;
   align-items: center;
-  margin: 0.375rem 0;
+  margin: 0.5rem 0;
 }
+.meter .more { grid-column: 3; }
 @media (max-width: 40rem) {
   body { padding: 0 1.125rem 2.5rem; }
   header { padding: 0.875rem 0; }
@@ -734,16 +784,15 @@ h4 { margin: 1.25rem 0 0.125rem; }
   #asof { margin-left: 0; }
   .meter { grid-template-columns: 1fr auto; gap: 0.125rem 0.75rem; }
   .meter .bar { grid-column: 1 / -1; grid-row: 2; }
-  .meter .more { grid-column: 1 / -1; grid-row: 3; margin-top: 0; }
+  .meter .more { grid-column: 1 / -1; grid-row: 3; }
 }
-.meter .more { grid-column: 3; margin-top: -0.75rem; }
-.bar { height: 0.5rem; background: var(--track); border-radius: 2px; overflow: hidden; }
+.bar { height: 0.625rem; background: var(--track); border-radius: 2px; overflow: hidden; }
 .bar.unread { height: 0; background: none; border-top: 1px dashed var(--muted); }
 .fill { --ink: var(--forest); height: 100%; border-radius: 0 2px 2px 0; background: var(--ink); }
 .fill.machine { --ink: var(--machine); }
 .fill.over { --ink: var(--red); }
 .fill.ask {
-  background: repeating-linear-gradient(135deg, var(--ink) 0 2px, transparent 2px 5px);
+  background: repeating-linear-gradient(135deg, var(--ink) 0 2px, transparent 2px 6px);
   border-right: 2px solid var(--ink);
 }
 .meter strong { color: var(--red); }
@@ -782,7 +831,7 @@ dd { margin: 0; overflow-wrap: anywhere; }
 @media (max-width: 40rem) {
   thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   tr { display: block; padding: 0.375rem 0; border-bottom: 1px solid var(--line); }
-  td { display: grid; grid-template-columns: 8.5rem minmax(0, 1fr); gap: 0 0.75rem; padding: 0.0625rem 0; border: 0; }
-  td::before { content: attr(data-label); padding-top: 0.1875rem; }
+  td { display: grid; grid-template-columns: 9.5rem minmax(0, 1fr); gap: 0 0.75rem; align-items: baseline; padding: 0.0625rem 0; border: 0; }
+  td::before { content: attr(data-label); }
 }
 """

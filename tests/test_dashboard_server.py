@@ -474,6 +474,14 @@ def test_only_the_warnings_and_the_refresh_problem_are_read_out_when_they_change
     assert "if (line.textContent !== words) line.textContent = words;" in page.SCRIPT
 
 
+def test_the_warnings_box_is_off_the_page_while_it_is_empty() -> None:
+    """An empty box that takes the keyboard's focus is a stop with nothing in it; both of its writers tidy it."""
+    assert '<div id="notices" role="region"' in page.PAGE
+    assert re.findall(r'<div id="notices"[^>]*>', page.PAGE)[0].endswith(' tabindex="0" hidden>')
+    for writer in ("function draw(", "function showProblem("):
+        assert "tidyNotices();" in page.SCRIPT.partition(writer)[2].partition("\n}\n")[0], writer
+
+
 def test_the_page_has_words_for_every_kind_of_warning() -> None:
     kinds = {
         rules.SCHEDULER_DOWN,
