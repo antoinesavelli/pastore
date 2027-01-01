@@ -1,7 +1,7 @@
 # pastore: status
 
-**Stage: in use.** Runs on both machines. Background jobs on the executor and the dashboard page are built, but not installed.
-**Waiting on owner:** install the dashboard and the executor's background jobs, or say not yet.
+**Stage: in use.** Runs on both machines. The read-only dashboard page is installed (2027-01-01). Background jobs on the executor are built, but not installed.
+**Waiting on owner:** finish setting up the executor's background jobs; accept or change the dashboard's checks (18 to 23, 26, 27).
 **Stage history:** design 2026-10-24; building 2026-10-25; in use 2026-10-31
 
 Public status. Edit in place; decisions are in `docs/DECISIONS.md`, the spec in `docs/DESIGN.md`. The owner keeps an
@@ -31,8 +31,8 @@ each unit checked by a separate fresh reviewer against the tests and checks; the
 | 8 Soak and close | Remaining |
 | 9 CPU jobs on the workstation (R36, D-072) | Built and audited on a branch; the audit's findings fixed or listed as left in D-072; merged 2026-12-30; the dispatcher and the gateway run it since their restart of 2026-12-31. Check 16 run live that day: the share set to 4 CPUs and 8 GiB, a first CPU job (a project's test suite, 2 CPUs and 2 GiB) passed its contract test, was listed and ran once to `done`; its scope showed `CPUQuota` 200%, `MemoryMax` 2 GiB and no swap, read back from systemd and the cgroup files, its process had neither session variable and an empty `CUDA_VISIBLE_DEVICES`, and no `pastore-*` scope or failed unit was left. That a GPU fault does not hold a CPU job is shown by test only: there was none during the run |
 | 10 CPU jobs on the executor first (R37, D-073 to D-075) | Built on a branch on 2026-12-31, with tests against a scripted ssh and systemd; the findings of two audits are fixed or listed as left in D-073 to D-075; merged 2026-12-31. Two more reviews, of the job runner before its install (2027-01-01), are answered in D-084, merged the same day. Not set up on the second host: no key, program or slice is installed there, and no host has a share. Check 17 has not been run. The owner's install steps are in `deploy/SECOND_HOST_JOBS.md` |
-| 11 The dashboard, read-only page (design section 8, D-076) | Built on a branch, on sample data and fakes; merged 2026-12-31. Not installed: no unit, settings file or forward is set up, and it has not run on live data. Checks 18 to 23 and kill lines 5 and 6 wait for the owner. Not built: any control |
-| 12 The dashboard: the coding sessions' line, warnings on the page (R46, R47, D-078); the look of the owner's site (D-079) | Built, against fakes; merged 2026-12-31 with row 11, not installed. The second host's whole-machine use is not read (R45 withdrawn, D-080). The first screen in the layout of other queue dashboards, with a tick box per machine, load graphs, a queue table and a timeline (D-081 to D-083), merged 2027-01-01. Checks 26 and 27 wait for the owner. Not built: warnings sent to a phone |
+| 11 The dashboard, read-only page (design section 8, D-076) | Built on a branch, on sample data and fakes; merged 2026-12-31. Installed on the workstation 2027-01-01: its user unit, its private settings and a forward for the owner's own devices; the page and its data answer on live data. Checks 18 to 23 and kill lines 5 and 6 wait for the owner. Not built: any control |
+| 12 The dashboard: the coding sessions' line, warnings on the page (R46, R47, D-078); the look of the owner's site (D-079) | Built, against fakes; merged 2026-12-31 and installed with row 11. The second host's whole-machine use is not read (R45 withdrawn, D-080). The first screen in the layout of other queue dashboards, with a tick box per machine, load graphs, a queue table and a timeline (D-081 to D-083), merged 2027-01-01. Checks 26 and 27 wait for the owner. Not built: warnings sent to a phone |
 
 ## Open items
 
