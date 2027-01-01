@@ -95,7 +95,10 @@ def ready(run: Runner, alias: str, keep: Collection[str]) -> int | None:
     there = [line.split(" ", 1)[0] for line in lines[1:]]
     if memory is None or not all(RUN_ID.fullmatch(run_id) for run_id in there):
         return None
-    for run_id in there:
-        if run_id not in keep and run(ssh_argv(alias, ["clean", run_id])).returncode != 0:
-            return None
-    return int(memory[1])
+    # Every leftover is asked, so one that cannot be cleaned does not keep the others running.
+    left = [
+        run_id
+        for run_id in there
+        if run_id not in keep and run(ssh_argv(alias, ["clean", run_id])).returncode != 0
+    ]
+    return None if left else int(memory[1])

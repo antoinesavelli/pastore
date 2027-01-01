@@ -1,6 +1,6 @@
 """The fleet dispatcher: each tick heartbeats, honours stop and run-now requests, reads the watched workload (recording a disruption that overlaps an executor run, R35, and stopping and holding the runs on other hosts while it is in trouble, R37), watches every running job and places the ready ones, never a CPU job whose last run may still be on another host (R37); a tick is bounded at 60 s (D-050 (6)).
 
-Depends on: policy (PolicyCache), manifest, state (State, rows, lock), checks (Host), hosts (read_host), placement (place, cpu_wait, job_hosts, nowhere), remote (ready), runner, run_end (Active, NoHandle, UNCONFIRMED, away, charge_crash, charge_failure, gone_by, host_lost, in_doubt, oom_killed, outage_reason, overdue, poll_run, sent_time_limit, settled), tick_bound, contract (Started), spec, workload_watch.
+Depends on: policy (PolicyCache), manifest, state (State, rows, lock), checks (Host), hosts (read_host), placement (place, cpu_wait, job_hosts, nowhere), remote (ready), runner, run_end (Active, NoHandle, UNCONFIRMED, away, charge_crash, charge_failure, ended_itself, gone_by, host_lost, in_doubt, oom_killed, outage_reason, overdue, poll_run, sent_time_limit, settled), tick_bound, contract (Started), spec, workload_watch.
 """
 
 import math
@@ -45,6 +45,7 @@ from pastore.run_end import (
     away,
     charge_crash,
     charge_failure,
+    ended_itself,
     gone_by,
     host_lost,
     in_doubt,
@@ -400,7 +401,7 @@ class Dispatcher(CriticalSections):
     ) -> None:
         spec = active.spec
         job = replace(self._job(spec, active.model), crash_streak=0)
-        if not timed_out and not oom and code in spec.ok_exit:
+        if not timed_out and not oom and code in spec.ok_exit and ended_itself(active):
             self._read(active, now, job, code)
             return
         # R37: a carrier that ended with no word may have left its run on the other host.

@@ -53,7 +53,7 @@ def test_invariant_a_job_on_a_second_host_runs_under_its_limits_in_the_jobs_slic
         "--user",
         "--quiet",
         f"--unit={UNIT}",
-        "--slice=pastore-jobs.slice",
+        "--slice=pastorejobs.slice",
         "--remain-after-exit",
         f"--working-directory={folder / 'src'}",
     ]
@@ -181,6 +181,21 @@ def test_fetch_sends_the_out_folder_and_the_two_logs_and_nothing_else(tmp_path: 
     assert set(carrier.FETCHED) == {"job-stdout.log", "job-stderr.log"}
     missing = there.call(f"fetch {OTHER}")
     assert (missing.returncode, missing.stdout) == (66, b"")
+
+
+def test_fetch_kills_what_an_ended_job_left_running_before_it_reads_the_result(
+    tmp_path: Path,
+) -> None:
+    """A service kept after its exit keeps what its main process left running, with no time limit (seen on systemd 255): the fetch kills that first, so nothing writes the result while it is read. A service still running is not touched."""
+    kill = ["systemctl", "--user", "kill", UNIT, "--signal=SIGKILL"]
+    there = started(tmp_path / "ended")
+    assert there.call(f"fetch {RUN}").returncode == 0
+    asked = [call[2:4] for call in there.calls("systemctl") if call[3] == UNIT]
+    assert kill in there.calls("systemctl") and asked[-2:] == [["show", UNIT], ["kill", UNIT]]
+    assert there.call(f"status {RUN}").stdout.decode().startswith("state=exited code=0")
+    going = started(tmp_path / "going", FAKE_SYSTEMD_MODE="hold")
+    assert going.call(f"fetch {RUN}").returncode == 0
+    assert kill not in going.calls("systemctl")
 
 
 def test_clean_stops_the_service_drops_what_systemd_keeps_and_deletes_the_copy(
@@ -592,6 +607,30 @@ def test_a_stop_is_not_called_done_when_systemd_cannot_be_asked(tmp_path: Path) 
     assert (there.runs / RUN).exists()
 
 
+def test_a_clean_that_could_not_read_the_service_does_not_answer_success_for_what_it_kept(
+    tmp_path: Path,
+) -> None:
+    """systemd fails to answer once, right after the stop: the clean deletes nothing, so it answers 75 even though a second look finds the service ended, and the next clean does the work."""
+    there = started(tmp_path)
+    systemctl = there.bin / "systemctl"
+    systemctl.rename(there.bin / "systemctl.real")
+    systemctl.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "flag = Path(os.environ['FAKE_SYSTEMD']) / 'show-fails-once'\n"
+        "if sys.argv[2] == 'show' and flag.exists():\n"
+        "    flag.unlink()\n"
+        "    sys.exit(1)\n"
+        "os.execv(sys.argv[0] + '.real', sys.argv)\n"
+    )
+    systemctl.chmod(0o755)
+    (there.systemd / "show-fails-once").touch()
+    answer = there.call(f"clean {RUN}")
+    assert answer.returncode == 75 and (there.runs / RUN / "out" / "result.txt").exists()
+    assert there.call(f"clean {RUN}").returncode == 0 and not (there.runs / RUN).exists()
+
+
 def test_a_clean_that_could_not_delete_the_folder_does_not_answer_success(tmp_path: Path) -> None:
     there = started(tmp_path)
     out = there.runs / RUN / "out"
@@ -610,7 +649,7 @@ def test_a_clean_that_could_not_delete_the_folder_does_not_answer_success(tmp_pa
         None,  # no slice file: systemd makes the slice up, with no limit
         "LoadState=loaded\nFragmentPath=\nMemoryMax=infinity\n",
         "LoadState=loaded\nFragmentPath=\nMemoryMax=8589934592\n",  # a limit, but no file behind it
-        "LoadState=loaded\nFragmentPath=/x/pastore-jobs.slice\nMemoryMax=infinity\n",
+        "LoadState=loaded\nFragmentPath=/x/pastorejobs.slice\nMemoryMax=infinity\n",
         "LoadState=not-found\nFragmentPath=\nMemoryMax=8589934592\n",
         "",
     ],
@@ -627,11 +666,11 @@ def test_start_is_refused_where_the_slice_is_not_installed_with_a_memory_limit(
     answer = there.call(f"start {RUN}", bundle())
     assert answer.returncode == 70
     assert (
-        answer.stderr == b"refused: pastore-jobs.slice is not installed here with a memory limit\n"
+        answer.stderr == b"refused: pastorejobs.slice is not installed here with a memory limit\n"
     )
     assert there.calls("systemd-run") == [] and not there.runs.exists()
     assert list((there.base / "incoming").iterdir()) == []
-    assert [call[2:4] for call in there.calls("systemctl")] == [["show", "pastore-jobs.slice"]]
+    assert [call[2:4] for call in there.calls("systemctl")] == [["show", "pastorejobs.slice"]]
 
 
 def test_a_jobs_own_environment_cannot_replace_the_run_folder_or_show_it_a_gpu(
@@ -735,7 +774,7 @@ def test_a_start_that_arrives_while_the_same_run_is_being_started_starts_nothing
 
 
 def test_the_slice_template_caps_all_jobs_together_with_no_swap_at_the_lowest_cpu_weight() -> None:
-    """deploy/pastore-jobs.slice is the unit the job runner names; its limits hold whatever a single job was given."""
+    """deploy/pastorejobs.slice is the unit the job runner names; its limits hold whatever a single job was given."""
     script = _import("pastore_job_host")
     unit = SCRIPT.parent / script.SLICE
     lines = (line.strip() for line in unit.read_text().splitlines())

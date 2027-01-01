@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""The one program pastore's key may run on a second host (R37): start, status, stop, fetch or clean one run of a CPU job, kept there as a transient user service in pastore-jobs.slice. A stop or a clean ends a run id for good: a start that comes after it starts nothing.
+"""The one program pastore's key may run on a second host (R37): start, status, stop, fetch or clean one run of a CPU job, kept there as a transient user service in pastorejobs.slice. A stop or a clean ends a run id for good: a start that comes after it starts nothing.
 
 Depends on: the Python 3.12 standard library, `systemd-run` and `systemctl` of the user's own systemd, and `uv` when the code sent has a `uv.lock`. It reads its one command from SSH_ORIGINAL_COMMAND and hands no word of it to a shell. Install steps: deploy/SECOND_HOST_JOBS.md.
 """
@@ -22,7 +22,7 @@ from typing import BinaryIO, TextIO
 VERBS = ("start", "status", "stop", "fetch", "clean")
 RUN_ID = re.compile(r"[0-9]{8}T[0-9]{6}-[0-9]{1,3}")
 ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]*")
-SLICE = "pastore-jobs.slice"
+SLICE = "pastorejobs.slice"
 JOB_MEMBER = ".pastore-job.json"
 MARGIN_S = 120
 STOP_WAIT_S = 10
@@ -331,11 +331,16 @@ def stop(run_id: str, out: TextIO) -> int:
 
 
 def fetch(run_id: str, sink: BinaryIO) -> int:
-    """Write the run's `out` folder and its two logs as one tar stream."""
+    """Write the run's `out` folder and its two logs as one tar stream, first killing what an ended job left running."""
     folder = _folder(run_id)
     if not (folder / "out").is_dir():
         print("refused: no such run", file=sys.stderr)
         return NO_RUN
+    seen = _state(run_id)
+    if (seen.get("ActiveState"), seen.get("SubState")) == ("active", "exited"):
+        # Its main process ended, but a service kept after its exit keeps what that process left running, with
+        # no time limit: kill it, so nothing writes the result while it is read (as on the workstation, R36).
+        _systemctl("kill", _unit(run_id), "--signal=SIGKILL")
     with tarfile.open(fileobj=sink, mode="w|") as bundle:
         bundle.add(folder / "out", arcname="out")
         for name in ("stdout.log", "stderr.log"):
@@ -349,7 +354,8 @@ def clean(run_id: str, out: TextIO) -> int:
     folder = _folder(run_id)
     _halt(run_id)
     if _going(_state(run_id)):
-        return _answer(run_id, out)
+        # Nothing was deleted, whatever a second look at the service says.
+        return _answer(run_id, out) or NOT_STOPPED
     _systemctl("reset-failed", _unit(run_id))
     shutil.rmtree(folder, ignore_errors=True)
     for stale in (_base() / "incoming").glob(f"{run_id}.*"):

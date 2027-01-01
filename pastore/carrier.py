@@ -182,7 +182,13 @@ def _run(
         print(f"pastore: the run is gone from the other host: {seen}", file=sys.stderr)
         call(["clean", run_id], None, None)
         return "lost", 1
-    _fetch(folder, run_id, call, sleep)
+    try:
+        _fetch(folder, run_id, call, sleep)
+    except (RuntimeError, tarfile.TarError) as exc:
+        # The job ended, but its result did not come back: that is the host's, and the job runs again.
+        print(f"pastore: {exc}", file=sys.stderr)
+        call(["clean", run_id], None, None)
+        return "host-refused", 1
     call(["clean", run_id], None, None)
     result, code = seen.get("result", ""), int(seen["code"])
     # An exit 0 that systemd does not call a success (the time limit, a signal, a memory kill) is not one.

@@ -235,6 +235,21 @@ def test_an_exit_0_that_systemd_does_not_call_a_success_is_not_one(
     assert call.verbs() == ["start", "fetch", "clean"]
 
 
+@pytest.mark.parametrize("code", [1, 66])
+def test_a_result_that_cannot_be_fetched_is_the_hosts_not_the_jobs(
+    tmp_path: Path, code: int
+) -> None:
+    """The job ended, and the host then could not hand over its result (an error reading it there, its folder gone): the run ends as the host's, so the job is not charged for it and runs again, and the copy is still deleted. The same for an answer that is no tar stream."""
+    run = Carried(tmp_path)
+    call = Calls(start=[ENDED], fetch=[(code, "")])
+    assert run.carry(call) == 1 and run.end() == "host-refused"
+    assert call.verbs() == ["start", "fetch", "clean"]
+    garbled = Carried(tmp_path / "garbled")
+    call = Calls(result=b"not a tar stream", start=[ENDED])
+    assert garbled.carry(call) == 1 and garbled.end() == "host-refused"
+    assert call.verbs() == ["start", "fetch", "clean"] and "out/result.txt" not in garbled.files()
+
+
 @pytest.mark.parametrize("first", ["state=starting", "state=unknown"])
 def test_the_carrier_waits_while_the_run_is_starting_or_its_state_cannot_be_read(
     tmp_path: Path, first: str

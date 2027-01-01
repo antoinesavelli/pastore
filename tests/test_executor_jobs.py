@@ -874,6 +874,33 @@ def test_a_run_on_the_executor_ends_by_its_carriers_exit_code_and_word(
     assert len(a.rig.run_in_calls) == (1 if status == "done" else 0)
 
 
+@pytest.mark.parametrize("word", ["", "timeout", "signal"])
+def test_invariant_a_carriers_own_exit_code_is_never_read_as_the_jobs_ok_exit(
+    tmp_path: Path, word: str
+) -> None:
+    """A task may count exit 1 as ok. The carrier's own 1 is not the job's: it broke and left no word, or systemd ended the service and the job's 0 was made a 1. The result is not read, the end is a counted failure, and a carrier with no word leaves its run in doubt."""
+    a = Away(tmp_path, only=(EXECUTOR,), ok_exit=frozenset({0, 1}))
+    a.rig.tick()
+    a.end(word, 1)
+    a.link.up = False  # so the job does not start again in the same tick
+    a.rig.tick()
+    detail = a.rig.events("run-end")[0].detail.split()
+    assert detail[1:3] == ["failed", "1"] and (run_end.UNCONFIRMED in detail) == (word == "")
+    assert a.job() == ("pending", 1) and a.rig.run_in_calls == []
+
+
+def test_a_jobs_own_exit_code_that_its_task_counts_as_ok_is_done_on_the_executor(
+    tmp_path: Path,
+) -> None:
+    a = Away(tmp_path, only=(EXECUTOR,), ok_exit=frozenset({0, 1}))
+    a.rig.tick()
+    a.end("exit-code", 1)
+    a.link.up = False
+    a.rig.tick()
+    assert a.rig.events("run-end")[0].detail.split()[1:3] == ["done", "1"]
+    assert a.job() == ("done", 0) and len(a.rig.run_in_calls) == 1
+
+
 def test_a_model_job_is_never_sent_as_a_carrier(tmp_path: Path) -> None:
     """Only a CPU job is run on another host; a model job's process stays on the workstation whichever host serves its model (R25)."""
     rig = Rig(tmp_path, [task(tmp_path, "m")], ["c/m"], hosts=shares())

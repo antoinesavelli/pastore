@@ -1,0 +1,15 @@
+# Template for ~/.config/systemd/user/pastorejobs.slice on a second host (R37): the one slice every CPU job that
+# pastore starts there runs in, whatever each job's own limits. Set CPUQuota= and MemoryMax= to the host's share
+# for jobs in policy.yaml (job_cpus x 100%, job_mem_gib), then `systemctl --user daemon-reload`. CPUWeight=idle
+# gives the jobs CPU time only when no other service of the same user's systemd wants it. The name has no dash
+# on purpose: systemd would put `a-b.slice` inside `a.slice`, and the weight counts among siblings only. It does
+# not rank the jobs below system services, which compete with everything of this user as one: against those the
+# quota above is the bound. Install steps: deploy/SECOND_HOST_JOBS.md. Not installed by the repo.
+[Unit]
+Description=pastore CPU jobs on this host (R37)
+
+[Slice]
+CPUQuota=400%
+MemoryMax=8G
+MemorySwapMax=0
+CPUWeight=idle

@@ -132,6 +132,20 @@ def test_a_host_that_keeps_a_leftover_run_is_not_ready() -> None:
     assert remote.ready(run, ALIAS, ()) is None
 
 
+def test_invariant_a_leftover_that_cannot_be_cleaned_does_not_keep_the_others_running() -> None:
+    """Every leftover is asked to stop, also after one refused: a run still going there is not left alone because an older one could not be deleted. The host still does not count as swept."""
+    run = Runner([RUN, OTHER])
+
+    def stuck(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if list(argv[-2:]) == ["clean", RUN]:
+            run.calls.append(["clean", RUN])
+            return subprocess.CompletedProcess(argv, 75, "state=running\n", "")
+        return run(argv)
+
+    assert remote.ready(stuck, ALIAS, ()) is None
+    assert run.calls == [["status"], ["clean", RUN], ["clean", OTHER]] and run.there == [RUN]
+
+
 def test_a_host_whose_job_runner_could_not_stop_a_leftover_run_is_not_ready(
     tmp_path: Path,
 ) -> None:

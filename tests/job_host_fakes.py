@@ -157,7 +157,7 @@ class JobHost:
             f"MemTotal:       32000000 kB\nMemAvailable:   {MEM_AVAILABLE_KB} kB\n"
         )
         self.slice = self.systemd / "slice"
-        installed = self.home / ".config" / "systemd" / "user" / "pastore-jobs.slice"
+        installed = self.home / ".config" / "systemd" / "user" / "pastorejobs.slice"
         self.slice.write_text(
             f"LoadState=loaded\nFragmentPath={installed}\nMemoryMax={8 * 1024**3}\n"
         )

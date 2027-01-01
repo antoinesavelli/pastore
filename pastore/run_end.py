@@ -22,6 +22,8 @@ MAX_ATTEMPTS = 3
 LINK_UNIT = "pastore-executor-link.service"
 # R37, in a run's end detail: nothing says the run ended on the other host (its stop was not confirmed, or its carrier left no word).
 UNCONFIRMED = "unconfirmed"
+# R37: systemd's results for a service whose main process ended by itself, with code 0 or with another.
+ENDED_ITSELF = ("success", "exit-code")
 
 
 @dataclass(frozen=True)
@@ -78,6 +80,11 @@ def settled(active: Active) -> bool:
         "",
         *HOST_LOST,
     )
+
+
+def ended_itself(active: Active) -> bool:
+    """R37: whether an exit code is the job's own: always on the workstation; for a run on another host only when its carrier wrote that the service ended by itself (`success`, or `exit-code` for a code that is not 0), so a carrier that broke, or a code it made up for a bad end, is never read as an ok exit."""
+    return not away(active) or end_word(active.run_dir.root) in ENDED_ITSELF
 
 
 def in_doubt(host: str, status: str, detail: str) -> bool:
