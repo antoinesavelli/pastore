@@ -1,11 +1,10 @@
-"""Repo-wide invariant scans over pastore's own source: never sudo, ssh in one named function only, and no real clock outside the CLI.
+"""Repo-wide invariant scans over pastore's own source: never sudo, never ssh, and no real clock outside the CLI.
 
 Depends on: the source files under pastore/ (scanned as AST), plus pastore.spec.idle_reason.
 """
 
 import ast
 import re
-from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
@@ -22,10 +21,6 @@ CLOCK_CALLS = {
     ("date", "today"),
 }
 CLOCK_ALLOWED = {"cli.py"}
-# The only functions that may build an ssh command, each by an owner's decision: module path under pastore/ -> function.
-SSH_BUILDERS: Mapping[str, str] = {
-    "dashboard/remote.py": "ssh_argv",  # D-077
-}
 SSH_COMMAND = re.compile(r"^(\S*/)?ssh(\s|$)")
 SUDO_WORD = re.compile(r"(^|[\s;&|(`])(\S*/)?(sudo|pkexec)(\s|$)")
 SYSTEM_CALL = re.compile(r"^(\S*/)?(systemctl|systemd-run)(\s|$)")
@@ -80,58 +75,19 @@ def _docstring_ids(tree: ast.Module) -> set[int]:
     return ids
 
 
-def _plain(item: ast.expr) -> bool:
-    """A word, a name, or a starred name: nothing that computes."""
-    inner = item.value if isinstance(item, ast.Starred) else item
-    return isinstance(inner, ast.Name) or (
-        isinstance(item, ast.Constant) and type(item.value) is str
-    )
-
-
-def _builder_ids(tree: ast.Module, builder: str | None) -> set[int]:
-    """Identity of every node of the one statement a builder may hold after its docstring, `return [...]` of words and names.
-
-    None when the name is bound twice at module level, or the body is anything else: then its ssh word is a violation too.
-    """
-    named = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == builder]
-    if len(named) != 1:
-        return set()
-    body = named[0].body[1:] if ast.get_docstring(named[0]) is not None else named[0].body
-    if len(body) != 1 or not isinstance(body[0], ast.Return):
-        return set()
-    made = body[0].value
-    if not isinstance(made, ast.List) or not all(_plain(item) for item in made.elts):
-        return set()
-    return {id(node) for node in ast.walk(body[0])}
-
-
-def _uses(tree: ast.Module, name: str) -> int:
-    """How often the source reads that name: as a bare name, as an attribute, or in an import."""
-    found = 0
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-            found += node.id == name
-        elif isinstance(node, ast.Attribute):
-            found += node.attr == name
-        elif isinstance(node, ast.Import | ast.ImportFrom):
-            found += sum(name in (a.name.rpartition(".")[2], a.asname) for a in node.names)
-    return found
-
-
 def ssh_violations(name: str, text: str) -> list[str]:
     """String constants starting with the ssh binary, bare or path-qualified, alone or as a shell command.
 
-    Docstrings are skipped (prose may mention ssh); a lookalike such as "sshd_config" is not the binary. So is the body
-    of the function SSH_BUILDERS names for this module, and nothing else in that module.
+    Docstrings are skipped (prose may mention ssh); a lookalike such as "sshd_config" is not the binary.
     """
     tree = ast.parse(text)
-    skipped = _docstring_ids(tree) | _builder_ids(tree, SSH_BUILDERS.get(name))
+    docstrings = _docstring_ids(tree)
     return [
         f"{name}:{node.lineno}: {node.value!r}"
         for node in ast.walk(tree)
         if isinstance(node, ast.Constant)
         and isinstance(node.value, str)
-        and id(node) not in skipped
+        and id(node) not in docstrings
         and SSH_COMMAND.match(node.value)
     ]
 
@@ -225,68 +181,14 @@ def test_invariant_never_sudo() -> None:
     assert found == []
 
 
-BUILDER = 'def ssh_argv(alias):\n    """ssh, once."""\n    return ["ssh", alias]\n'
-
-
-def test_the_ssh_scan_allows_only_the_named_function_of_the_named_module() -> None:
-    """An ssh command anywhere else is caught, in the allowed module too."""
-    for module in SSH_BUILDERS:
-        assert ssh_violations(module, BUILDER) == []
-        for other in (
-            'ARGV = ["ssh", "h"]\n',
-            'def run(alias):\n    return ["ssh", alias]\n',
-            'def run(alias):\n    return f"ssh {alias} true"\n',
-            'def run():\n    return ["sh", "-c", "/usr/bin/ssh h true"]\n',
-            'class C:\n    def ssh_argv(self):\n        return ["ssh", "h"]\n',
-            'def outer():\n    def ssh_argv():\n        return ["ssh", "h"]\n    return ssh_argv\n',
-            'def f(argv=["ssh", "h"]):\n    return argv\n',
-        ):
-            assert len(ssh_violations(module, BUILDER + other)) == 1, other
-        assert ssh_violations(module, 'def ssh_argv(a=["ssh", "h"]):\n    return a\n')
-        for body in (
-            '    subprocess.run(["ssh", alias, "reboot"])\n    return []\n',
-            '    return ["ssh", alias] + ["reboot"]\n',
-            '    return ["ssh", alias, extra()]\n',
-            '    return ["ssh", f"{alias} reboot"]\n',
-            '    def more():\n        return ["ssh", "h"]\n    return more()\n',
-            '    return ("ssh", alias)\n',
-        ):
-            assert ssh_violations(module, "def ssh_argv(alias):\n" + body), body
-        assert ssh_violations(module, BUILDER + BUILDER), "a second function of that name"
-        name = module.rpartition("/")[2]
-        for elsewhere in ("cli.py", f"gateway/{name}", f"dashboard/x/{name}", "dashboard/page.py"):
-            assert ssh_violations(elsewhere, BUILDER), elsewhere
-
-
 def test_invariant_never_ssh() -> None:
-    """No code under pastore/ (the gateway included) builds an ssh command but the functions of SSH_BUILDERS, each of which does."""
-    for module, builder in SSH_BUILDERS.items():
-        tree = ast.parse((PACKAGE / module).read_text())
-        built = [n for n in ast.walk(tree) if id(n) in _builder_ids(tree, builder)]
-        assert [n for n in built if isinstance(n, ast.Constant) and n.value == "ssh"], module
+    """No module under pastore/ (the gateway included) builds an ssh command; the user unit owns the executor link."""
     found = [
         v
         for p in _all_sources()
         for v in ssh_violations(str(p.relative_to(PACKAGE)), p.read_text())
     ]
     assert found == []
-
-
-def test_invariant_the_ssh_command_is_used_once_in_the_module_that_builds_it() -> None:
-    """Nothing else under pastore/ can take the command and add to it."""
-    assert (
-        _uses(
-            ast.parse("from a.remote import ssh_argv as s\nx.ssh_argv\nssh_argv(1)\n"), "ssh_argv"
-        )
-        == 3
-    )
-    for module, builder in SSH_BUILDERS.items():
-        used = {
-            str(p.relative_to(PACKAGE)): count
-            for p in _all_sources()
-            if (count := _uses(ast.parse(p.read_text()), builder))
-        }
-        assert used == {module: 1}
 
 
 def test_invariant_no_real_clock_in_decision_code() -> None:

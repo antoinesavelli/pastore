@@ -1,6 +1,6 @@
 """`python -m pastore.dashboard`: bind the real clock and stdout, then serve the live readers' snapshot or a recorded one.
 
-Depends on: pastore.dashboard.server, .shapes, .snapshot, .rules and .remote, pastore.policy, aiohttp.web; pastore.dashboard.readers and .settings in live mode only.
+Depends on: pastore.dashboard.server, .shapes, .snapshot and .rules, pastore.policy, aiohttp.web; pastore.dashboard.readers and .settings in live mode only.
 """
 
 import argparse
@@ -13,7 +13,6 @@ from pathlib import Path
 
 from aiohttp import web
 
-from pastore.dashboard.remote import live_link, with_executor
 from pastore.dashboard.rules import Alert, log_line, warnings
 from pastore.dashboard.server import make_app
 from pastore.dashboard.shapes import Build, Collect, Inputs, Limits, Reading, Snapshot
@@ -49,14 +48,12 @@ def warned(build: Build, limits: Limits, log: Callable[[str], None]) -> Build:
 
 
 def _live(policy: Path, settings_path: Path | None) -> tuple[Collect, Build, tuple[str, ...]]:
-    """The live readers, with the second machine's when an alias is set, the snapshot with its warnings, and the host names of the settings file."""
+    """The live readers, the snapshot with its warnings, and the host names of the settings file."""
     from pastore.dashboard.readers import live_collector
     from pastore.dashboard.settings import load_settings
 
     settings = load_settings(settings_path)
     collect = live_collector(policy, settings, Path.home())
-    if settings.executor_ssh:
-        collect = with_executor(collect, live_link(settings.executor_ssh, _now).read)
     return collect, warned(build_snapshot, settings.limits, _log), settings.names
 
 

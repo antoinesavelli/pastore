@@ -24,7 +24,6 @@ from aiohttp import web
 from pastore.dashboard import __main__ as entry
 from pastore.dashboard import page, rules, server
 from pastore.dashboard.shapes import (
-    CONNECTING,
     SAMPLE_DATA,
     HostModels,
     Inputs,
@@ -644,38 +643,27 @@ def test_each_warning_is_in_the_snapshot_while_it_lasts_and_in_the_log_once() ->
     assert len(log) == 4
 
 
-@pytest.mark.parametrize("alias", ["", "second-host"])
-def test_live_mode_reads_the_second_machine_only_with_an_alias_and_serves_the_warnings(
-    alias: str,
+def test_live_mode_serves_the_warnings_and_reads_no_use_of_the_second_machine(
     served: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     given, now, _ = fixtures.load()
     collector = Collector(replace(given, usage={"workstation": given.usage["workstation"]}))
-    linked: list[str] = []
     monkeypatch.setattr(
         entry, "_now", lambda: now
     )  # the recorded readings are current at their own time
-
-    def live_link(name: str, clock: Callable[[], datetime]) -> SimpleNamespace:
-        assert clock().tzinfo is UTC
-        linked.append(name)
-        return SimpleNamespace(read=lambda now: Reading(reason=CONNECTING))
-
-    monkeypatch.setattr(entry, "live_link", live_link)
     fake_readers(
         monkeypatch,
-        load_settings=lambda path: Settings(executor_ssh=alias, limits=Limits(1, 10)),
+        load_settings=lambda path: Settings(limits=Limits(1, 10)),
         live_collector=lambda policy, settings, home: collector,
     )
     assert entry.main(["--policy", "p.yaml"]) == 0
-    assert linked == ([alias] if alias else [])
     status, text = asyncio.run(fetch(served["app"], "/snapshot.json"))
     snapshot = json.loads(text)
     reasons = {row["name"]: row["reason"] for row in snapshot["sources"]}
     assert status == 200
-    assert reasons[f"usage:{EXECUTOR}"] == (CONNECTING if alias else "not measured")
+    assert reasons[f"usage:{EXECUTOR}"] == "not measured"
     waits = {row["limit"] for row in snapshot["warnings"] if row["kind"] == "job-waiting"}
     assert waits == {1.0}, "the settings' own limit"
     lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith("warning ")]

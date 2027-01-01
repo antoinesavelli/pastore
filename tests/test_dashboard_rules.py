@@ -12,7 +12,6 @@ import pytest
 
 from pastore.dashboard.rules import Alert, log_line, warnings
 from pastore.dashboard.shapes import (
-    CONNECTING,
     GIB,
     CallQueue,
     Group,
@@ -69,10 +68,9 @@ def found(active: tuple[Alert, ...] = (), limits: Limits = LIMITS, **changes: An
     return list(warnings(build_snapshot(fine(**changes), NOW), limits, active))
 
 
-def test_nothing_wrong_gives_no_warning_and_a_use_nobody_asked_for_is_not_wrong() -> None:
+def test_nothing_wrong_gives_no_warning_and_a_use_nothing_reads_is_not_wrong() -> None:
     assert found() == []
-    waiting = {WS: fine().usage[WS], EX: Reading[HostUsage](reason=CONNECTING)}
-    assert found(usage=waiting) == []
+    assert found(usage={WS: fine().usage[WS]}) == []
 
 
 def test_a_silent_and_an_unread_source_are_named() -> None:
@@ -97,13 +95,12 @@ def test_a_second_machine_of_which_nothing_is_current_is_one_warning() -> None:
     assert found(usage=old) == [Alert("source-stale", f"usage:{EX}")], "its model server answers"
 
 
-def test_a_machine_still_being_connected_to_is_not_called_unreachable() -> None:
-    """Its model server alone is down: that source is named, now and once the connection is up."""
+def test_a_second_machine_whose_use_nothing_reads_is_not_called_unreachable() -> None:
+    """Its model server alone is down: that source is named."""
     down = Reading[HostModels](reason="executor-down")
     good = fine()
     given = {WS: good.models[WS], EX: down}
-    connecting = {WS: good.usage[WS], EX: Reading[HostUsage](reason=CONNECTING)}
-    assert found(models=given, usage=connecting) == [Alert("source-unread", f"models:{EX}")]
+    assert found(models=given, usage={WS: good.usage[WS]}) == [Alert("host-unreachable", host=EX)]
     up = {WS: good.usage[WS], EX: Reading(HostUsage(1.0, 4, 1, 2), ago(0))}
     assert found(models=given, usage=up) == [Alert("source-unread", f"models:{EX}")]
 

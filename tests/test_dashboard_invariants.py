@@ -74,9 +74,8 @@ WRITES = {
     "write_text",
 }
 BUILTIN_WRITES = {"open", "getattr", "setattr", "exec", "eval", "__import__"}
-# The only prints to anywhere but standard output: the start-up error, the policy cache's log line, and the fixed
-# script to the ssh child (D-077).
-PRINTS_TO = {("__main__.py", "sys.stderr"), ("readers.py", "sys.stderr"), ("remote.py", "stdin")}
+# The only prints to anywhere but standard output: the start-up error and the policy cache's log line.
+PRINTS_TO = {("__main__.py", "sys.stderr"), ("readers.py", "sys.stderr")}
 PROBE = (
     "import sys\n"
     "import pastore.cli\n"
@@ -243,8 +242,8 @@ def test_invariant_dashboard_only_reads_the_job_database() -> None:
     missed = [text for text in CAUGHT if not state_write_violations("x.py", text)]
     assert missed == []
     assert state_write_violations("x.py", ALLOWED) == []
-    assert state_write_violations("remote.py", "print(script, file=stdin)\n") == []
-    assert state_write_violations("remote.py", "print(script, file=sys.stderr)\n")
+    assert state_write_violations("readers.py", "print(line, file=sys.stderr)\n") == []
+    assert state_write_violations("readers.py", "print(script, file=stdin)\n")
     assert [v for p in _sources() for v in state_write_violations(p.name, p.read_text())] == []
 
 

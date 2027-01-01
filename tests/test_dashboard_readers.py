@@ -4,7 +4,6 @@ Depends on: pastore.dashboard.readers and .settings, pastore.dashboard.snapshot,
 """
 
 import errno
-import json
 import re
 import subprocess
 import time
@@ -248,7 +247,7 @@ def test_every_setting_is_read(tmp_path: Path) -> None:
         "gateway_url: http://127.0.0.1:9999/\nnames: [Dash.example.ts.net]\ngroups:\n"
         "  - name: coding sessions\n"
         "    cgroups: ['system.slice/watched-*.service', 'user.slice/a\\x2db@1.service']\n"
-        "executor_ssh: second-host\nlimits: {waiting_minutes: 90, over_ask_percent: 0}\n"
+        "limits: {waiting_minutes: 90, over_ask_percent: 0}\n"
     )
     assert load_settings(path) == Settings(
         gateway_url="http://127.0.0.1:9999",
@@ -259,42 +258,17 @@ def test_every_setting_is_read(tmp_path: Path) -> None:
                 ("system.slice/watched-*.service", "user.slice/a\\x2db@1.service"),
             ),
         ),
-        executor_ssh="second-host",
         limits=Limits(waiting_minutes=90, over_ask_percent=0),
     )
 
 
-def test_without_an_alias_the_second_machine_is_not_read_and_each_limit_has_a_default(
+def test_each_limit_has_a_default(
     tmp_path: Path,
 ) -> None:
-    assert Settings().executor_ssh == "" and Settings().limits == Limits(360, 10)
+    assert Settings().limits == Limits(360, 10)
     path = tmp_path / "dashboard.yaml"
     path.write_text("limits: {waiting_minutes: 5}\n")
     assert load_settings(path) == Settings(limits=Limits(waiting_minutes=5))
-
-
-@pytest.mark.parametrize(
-    "alias",
-    [
-        "-v",
-        "-oProxyCommand=x",
-        "",
-        "a b",
-        "user@host",
-        "a/b",
-        "a;b",
-        "$(x)",
-        "host:22",
-        "a\nb",
-        "h" * 65,
-        5,
-    ],
-)
-def test_an_alias_that_is_not_a_plain_name_is_refused(tmp_path: Path, alias: object) -> None:
-    path = tmp_path / "dashboard.yaml"
-    path.write_text(f"executor_ssh: {json.dumps(alias)}\n")
-    with pytest.raises(SettingsError, match="executor_ssh must be an ssh alias"):
-        load_settings(path)
 
 
 def test_a_group_may_not_take_the_name_of_the_pages_own_sessions_line(tmp_path: Path) -> None:

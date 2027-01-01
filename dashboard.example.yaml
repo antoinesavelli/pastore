@@ -16,12 +16,6 @@ gateway_url: http://127.0.0.1:11434
 #   - name: browser tests
 #     cgroups: ["user.slice/user-1000.slice/user@1000.service/browser-tests.slice"]
 
-# The second machine's CPU, memory and graphics memory, read over ssh while the page is open (never otherwise). This is
-# the alias of that machine in your ssh configuration; ssh must reach it without asking for anything. Leave it out and
-# no connection is ever made. Use a key that can run nothing but the reader: an ordinary login key can do far more than
-# this page needs.
-# executor_ssh: second-host
-
 # When the page warns. Both are optional; these are the defaults.
 # limits:
 #   waiting_minutes: 360    # a job has been ready to run for longer than this

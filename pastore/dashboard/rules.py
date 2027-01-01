@@ -10,7 +10,6 @@ from datetime import datetime
 from typing import Any
 
 from pastore.dashboard.shapes import (
-    CONNECTING,
     CPU,
     CURRENT,
     GPU,
@@ -32,7 +31,7 @@ JOB_OVER_ASK = "job-over-ask"
 MODEL_OVER_ASK = "model-over-ask"
 JOB_WAITING = "job-waiting"
 CPUS, MEMORY, MINUTES = "CPUs", "GiB", "minutes"
-NOT_WRONG = frozenset({NOT_MEASURED, CONNECTING})  # unread because nobody asked for it, or not yet
+NOT_WRONG = frozenset({NOT_MEASURED})  # unread because nothing reads it
 
 
 @dataclass(frozen=True)
@@ -91,7 +90,7 @@ def _sources(snapshot: Snapshot) -> Iterator[Alert]:
     """One warning per source that is not current, or one for a second machine of which no source is."""
     rows = _rows(snapshot, "sources")
     asked = [row for row in rows if row["reason"] not in NOT_WRONG]
-    lost = _lost(asked) - {_host(row) for row in rows if row["reason"] == CONNECTING}
+    lost = _lost(asked)
     yield from (Alert(UNREACHABLE, host=host) for host in sorted(lost))
     for row in asked:
         if row["state"] != CURRENT and _host(row) not in lost:

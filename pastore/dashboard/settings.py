@@ -16,7 +16,6 @@ from pastore.policy_fields import CRAFTED, NoAliasLoader, check_fields, matching
 
 CGROUP_PART = re.compile(r"[A-Za-z0-9@:._*\\-]+")
 GROUP_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 @:._+-]{0,63}")
-SSH_ALIAS = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}")
 MAX_PERCENT = 1000
 
 
@@ -112,9 +111,6 @@ SETTINGS: Mapping[str, Callable[[object], Any]] = {
     "gateway_url": _gateway_url,
     "names": _names,
     "groups": _groups,
-    "executor_ssh": matching(
-        SSH_ALIAS, "an ssh alias: letters, digits, '.', '_', '-', not '-' first"
-    ),
     "limits": _limits,
 }
 
