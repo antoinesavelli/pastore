@@ -343,7 +343,7 @@ One row per module under `pastore/`; the unit texts and measurement scripts are 
 | `dashboard/server.py`, `dashboard/page.py`, `dashboard/__main__.py` | The aiohttp app and its limits, the page, `python -m pastore.dashboard` and its sample-data preview (R43, R44) |
 | `gateway/server.py`, `gateway/__main__.py` | The aiohttp proxy, the `Host` check, the body room, route refusal, the idle and client stall limits, `/pastore/status`, policy copy, `python -m pastore.gateway` (R20, R23, R24, R32) |
 
-## 8. The dashboard (D-076 to D-081)
+## 8. The dashboard (D-076 to D-082)
 
 Status: **the read-only page is built, with the coding sessions' line and the warnings; it is not part of a default
 install.** R38 to R47 come from the owner's answers (2026-12-31). Checks 18 to 28 and kill lines
@@ -354,6 +354,11 @@ call). Each of those needs its own decision row.
 The page is laid out by function: a band for GPU model work, a band for CPU and memory jobs, a band for work on the
 machine that pastore does not manage. In each band the hosts sit side by side. The bands are
 folded under "Details"; the first screen holds the warnings, one bar per machine and resource, and the jobs (D-081).
+
+The page does not repeat the owner's separate project status board (D-082). This page: what the machines use, and
+pastore's own queue of jobs and model requests. The board: the projects (stage, backups, tests, scheduled and always-on
+jobs) and what needs the owner. So no project stage, git state or cross-project to-do is shown here. Coding sessions may
+be on both: here how much of the machine they use, there how many are open and for which project.
 
 | # | Refinement | Why |
 |---|---|---|
