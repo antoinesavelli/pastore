@@ -29,10 +29,13 @@ each unit checked by a separate fresh reviewer against the tests and checks; the
 | 7 Audit | Run 2026-12-29; fixes in D-068 and D-069 |
 | 8 Soak and close | Remaining |
 | 9 CPU jobs on the workstation (R36, D-072) | Built and audited on a branch; the audit's findings fixed or listed as left in D-072; merged 2026-12-30; the dispatcher and the gateway run it since their restart of 2026-12-31. Check 16 run live that day: the share set to 4 CPUs and 8 GiB, a first CPU job (a project's test suite, 2 CPUs and 2 GiB) passed its contract test, was listed and ran once to `done`; its scope showed `CPUQuota` 200%, `MemoryMax` 2 GiB and no swap, read back from systemd and the cgroup files, its process had neither session variable and an empty `CUDA_VISIBLE_DEVICES`, and no `pastore-*` scope or failed unit was left. That a GPU fault does not hold a CPU job is shown by test only: there was none during the run |
-| 11 The dashboard, read-only page (design section 8, D-076) | Built on a branch, on sample data and fakes; not merged, not installed. Checks 18 to 23 and kill lines 5 and 6 wait for the owner. Not built: the second host's CPU and memory reading, warnings, any control |
+| 11 The dashboard, read-only page (design section 8, D-076) | Built on a branch, on sample data and fakes; not merged, not installed. Checks 18 to 23 and kill lines 5 and 6 wait for the owner. Not built: any control |
+| 12 The dashboard: the second host's use, the coding sessions' line, warnings on the page (R45 to R47, D-077, D-078) | Built on a branch, against fakes: the read over ssh has not been run against a real host. Checks 24 to 28 and kill line 7 wait for the owner. Not built: warnings sent to a phone |
 
 ## Open items
 
+- **The dashboard's ssh key (D-077, flagged):** the read of the second host uses the owner's existing key. Replace it with
+  one that can run only the reader.
 - The live interruption drill (check 14) and the soak run in Phase 8.
 - The foreign-workload watch windows and limits have no baseline and are the owner's to revisit (check 15).
 - `dispatcher.py` has a weak maintainability index in the owner's scorecard.
