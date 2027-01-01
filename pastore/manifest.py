@@ -31,7 +31,7 @@ ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]*")
 DURATION = re.compile(r"([1-9][0-9]*)([smh])")
 UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600}
 TASK_KEYS = frozenset(
-    "id kind argv cwd env model models timeout ok_exit resumable ollama_env model_env reader ready needs".split()
+    "id kind argv cwd env model models timeout ok_exit resumable ollama_env model_env reader ready needs hosts".split()
 )
 MODEL_KEYS = frozenset({"model", "models", "ollama_env", "model_env"})
 MAX_NEED = 1024
@@ -150,6 +150,20 @@ def _needs(value: object) -> Needs:
     return Needs(value["cpus"], value["mem_gib"] * GIB)
 
 
+def _hosts(value: object) -> tuple[str, ...]:
+    """R37: the hosts a CPU job is kept to, as policy host names, each once."""
+    if (
+        not isinstance(value, list)
+        or not value
+        or not all(isinstance(h, str) and NAME.fullmatch(h) for h in value)
+        or len(set(value)) != len(value)
+    ):
+        raise ManifestError(
+            f"hosts must be a non-empty list of host names matching {NAME.pattern}, each once"
+        )
+    return tuple(value)
+
+
 def _ok_exit(value: object) -> frozenset[int]:
     if value is None:
         return frozenset({0})
@@ -229,6 +243,8 @@ def _parse_task(
     cpu = "needs" in raw  # R36: a CPU job has no model, so none of the model keys
     if cpu and MODEL_KEYS & raw.keys():
         errors.append(f"{tid}: a task with needs may not set {sorted(MODEL_KEYS & raw.keys())}")
+    if "hosts" in raw and not cpu:  # R37: a model job's host is where its model fits (R25)
+        errors.append(f"{tid}: hosts is for a task with needs only")
     ollama_env = "" if cpu else guard(lambda: _ollama_env(raw.get("ollama_env")), "")
     model_env = "" if cpu else guard(lambda: _model_env(raw.get("model_env"), ollama_env), "")
     cwd = guard(lambda: _cwd(raw.get("cwd"), root), root)
@@ -252,6 +268,7 @@ def _parse_task(
         root=root,
         fingerprint=guard(lambda: _fingerprint(raw, consumer, root), ""),
         needs=guard(lambda: _needs(raw["needs"]), None) if cpu else None,
+        hosts=guard(lambda: _hosts(raw["hosts"]), ()) if cpu and "hosts" in raw else (),
     )
 
 

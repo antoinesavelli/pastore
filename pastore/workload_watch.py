@@ -1,11 +1,11 @@
-"""R35 foreign-workload watch: log lines of watched units in this machine's journal against executor run spans; records and alerts only.
+"""R35 foreign-workload watch: log lines of watched units in this machine's journal against executor run spans, and the last moment the watched workload was in trouble; it reads and reports, the dispatcher acts (R37).
 
 Depends on: pastore.runner (Runner), pastore.spec (WatchConfig, Signal) and stdlib; the journal is read on the workstation through an injected runner.
 """
 
 import json
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import NamedTuple
@@ -17,6 +17,7 @@ AFTER_RUN = timedelta(minutes=10)
 KEEP_AFTER_END = timedelta(minutes=30)
 LOOKBACK = timedelta(minutes=15)
 STATUS_WINDOW = timedelta(minutes=30)
+CLEAN_FOR = timedelta(minutes=15)
 MAX_DIGITS = 9
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -54,7 +55,8 @@ class Disruption:
     end: datetime | None
 
 
-def _iso(at: datetime) -> str:
+def stamp(at: datetime) -> str:
+    """UTC to the second with a Z, the form the watch prints."""
     return at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -67,25 +69,37 @@ class Overlap:
 
     def key(self) -> str:
         """The dedupe key: the same overlap re-read on a later tick has the same key."""
-        return f"{self.span.run_id} {self.disruption.signal} {_iso(self.disruption.start)}"
+        return f"{self.span.run_id} {self.disruption.signal} {stamp(self.disruption.start)}"
 
     def detail(self) -> str:
         """One line naming both time spans; only our own fields, never journal text."""
         s, d = self.span, self.disruption
-        run_end = "running" if s.end is None else _iso(s.end)
-        gone = "ongoing" if d.end is None else _iso(d.end)
+        run_end = "running" if s.end is None else stamp(s.end)
+        gone = "ongoing" if d.end is None else stamp(d.end)
         return (
-            f"run={s.run_id} {s.ref} run={_iso(s.start)}..{run_end} "
-            f"signal={d.signal} disruption={_iso(d.start)}..{gone}"
+            f"run={s.run_id} {s.ref} run={stamp(s.start)}..{run_end} "
+            f"signal={d.signal} disruption={stamp(d.start)}..{gone}"
         )
 
 
 @dataclass(frozen=True)
 class Watch:
-    """The watch result: "armed", "down", "no-signal" or "unreadable: <reason>", plus the overlaps found."""
+    """The watch result: "armed", "down", "no-signal" or "unreadable: <reason>", the overlaps found, the last moment of trouble in what was read or remembered (None when there was none), and the signals left bad; the dispatcher keeps the last two for the next read."""
 
     status: str
     overlaps: tuple[Overlap, ...]
+    trouble: datetime | None = None
+    bad: frozenset[str] = frozenset()
+
+    def held_until(self, now: datetime) -> datetime | None:
+        """Until when nothing may run on another host (R37): CLEAN_FOR after the last trouble; None once that is past, or with no trouble."""
+        until = None if self.trouble is None else self.trouble + CLEAN_FOR
+        return until if until is not None and now < until else None
+
+    @property
+    def unreadable(self) -> bool:
+        """True when the signals could not be read, so nothing new may start on another host (R37)."""
+        return self.status.startswith("unreadable")
 
 
 JournalReader = Callable[[str, datetime], list[Line]]
@@ -192,13 +206,39 @@ def overlaps(spans: Sequence[Span], found: Sequence[Disruption]) -> list[Overlap
     return sorted(hits, key=lambda o: (o.disruption.start, o.span.run_id, o.disruption.signal))
 
 
+def last_trouble(
+    config: WatchConfig, lines: Sequence[Line], now: datetime, bad: Collection[str] = ()
+) -> tuple[datetime | None, frozenset[str]]:
+    """The last moment the watched workload was in trouble (R37; None when it was not) and the signals left bad: `now` while the latest sample of a signal is bad, else the latest return to good."""
+    # `bad` names the signals an earlier read left bad: one with no newer sample is still bad, however old its
+    # line and whatever the status. The `status` signal counts when it turns bad only: its staying bad says the
+    # workload is not running.
+    moments = [d.start for d in disruptions(config, lines) if d.signal == config.status]
+    names = {signal.name for signal in config.signals} - {config.status}
+    state = dict.fromkeys(names & set(bad), False)
+    for at, signal, good in _samples(config, lines):
+        if signal in names:
+            if good and state.get(signal) is False:
+                moments.append(at)
+            state[signal] = good
+    left = frozenset(name for name, good in state.items() if not good)
+    return (now if left else max(moments, default=None)), left
+
+
 def read_since(now: datetime, spans: Sequence[Span]) -> datetime:
     """How far back to read: the status window, or LOOKBACK before the earliest span, whichever is earlier."""
     return min([now - STATUS_WINDOW, *(s.start - LOOKBACK for s in spans)])
 
 
-def watch(config: WatchConfig, now: datetime, spans: Sequence[Span], read: JournalReader) -> Watch:
-    """Read the watched units and report the status and any overlap with the spans; it never acts."""
+def watch(
+    config: WatchConfig,
+    now: datetime,
+    spans: Sequence[Span],
+    read: JournalReader,
+    bad: Collection[str] = (),
+    trouble: datetime | None = None,
+) -> Watch:
+    """Read the watched units and report the status, any overlap with the spans and the trouble; it never acts. `bad` and `trouble` are what the last read left: the trouble is never earlier than the one remembered, and a signal left bad is dropped only by a newer good line of it, by leaving the watch, or by a read whose every status sample is bad (the workload is not running)."""
     since = read_since(now, spans)
     try:
         lines = [line for unit in config.units for line in read(unit, since)]
@@ -210,4 +250,7 @@ def watch(config: WatchConfig, now: datetime, spans: Sequence[Span], read: Journ
         if s.signal == config.status and s.at >= now - STATUS_WINDOW
     ]
     status = "no-signal" if not recent else "armed" if recent[-1].good else "down"
-    return Watch(status, tuple(overlaps(spans, disruptions(config, lines))))
+    found = tuple(overlaps(spans, disruptions(config, lines)))
+    stopped = bool(recent) and not any(s.good for s in recent)
+    last, left = last_trouble(config, lines, now, () if stopped else bad)
+    return Watch(status, found, max(filter(None, (trouble, last)), default=None), left)
