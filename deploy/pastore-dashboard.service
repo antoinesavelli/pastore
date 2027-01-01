@@ -1,4 +1,4 @@
-# Template for ~/.config/systemd/user/pastore-dashboard.service (R38 to R44). Copy it, check that the checkout is at
+# Template for ~/.config/systemd/user/pastore-dashboard.service (R38 to R47). Copy it, check that the checkout is at
 # ~/pastore, optionally copy dashboard.example.yaml to dashboard.yaml, then `systemctl --user daemon-reload`.
 # It listens on this machine only: put a private network's forward in front of it to open it from another device.
 # Not installed by the repo. The gateway and the dispatcher do not need it.

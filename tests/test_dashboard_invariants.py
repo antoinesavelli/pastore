@@ -74,6 +74,9 @@ WRITES = {
     "write_text",
 }
 BUILTIN_WRITES = {"open", "getattr", "setattr", "exec", "eval", "__import__"}
+# The only prints to anywhere but standard output: the start-up error, the policy cache's log line, and the fixed
+# script to the ssh child (D-077).
+PRINTS_TO = {("__main__.py", "sys.stderr"), ("readers.py", "sys.stderr"), ("remote.py", "stdin")}
 PROBE = (
     "import sys\n"
     "import pastore.cli\n"
@@ -139,6 +142,16 @@ def _use_violations(node: ast.AST, read_only: set[int]) -> list[str]:
     return []
 
 
+def _print_violations(name: str, node: ast.AST) -> list[str]:
+    """A print into a file or a pipe, which writes as `.write` does, anywhere but the places PRINTS_TO names."""
+    if not (
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "print"
+    ):
+        return []
+    targets = [ast.unparse(k.value) for k in node.keywords if k.arg in ("file", None)]
+    return [f"print to {target}" for target in targets if (name, target) not in PRINTS_TO]
+
+
 def state_write_violations(name: str, text: str) -> list[str]:
     """Every way this scan knows for dashboard source to write state, files or a model request (R38)."""
     tree = ast.parse(text)
@@ -149,6 +162,7 @@ def state_write_violations(name: str, text: str) -> list[str]:
             found += [f"{name}:{node.lineno}: import {v}" for v in _import_violations(node)]
         else:
             found += [f"{name}:{node.lineno}: {v}" for v in _use_violations(node, read_only)]
+            found += [f"{name}:{node.lineno}: {v}" for v in _print_violations(name, node)]
     return found
 
 
@@ -207,6 +221,8 @@ CAUGHT = (
     "f = partial(open_state, paths)\n",
     "Path('policy.yaml').write_text('x')\n",
     "open('policy.yaml', 'w')\n",
+    "print('x', file=handle)\n",
+    "print('x', **how)\n",
     "http_json(url + '/api/generate', {}, 5)\n",
 )
 ALLOWED = (
@@ -227,6 +243,8 @@ def test_invariant_dashboard_only_reads_the_job_database() -> None:
     missed = [text for text in CAUGHT if not state_write_violations("x.py", text)]
     assert missed == []
     assert state_write_violations("x.py", ALLOWED) == []
+    assert state_write_violations("remote.py", "print(script, file=stdin)\n") == []
+    assert state_write_violations("remote.py", "print(script, file=sys.stderr)\n")
     assert [v for p in _sources() for v in state_write_violations(p.name, p.read_text())] == []
 
 

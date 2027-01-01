@@ -1,6 +1,6 @@
-"""Reads the dashboard's live inputs, read-only: the state database, the front door's counts, each model server, this machine's use, the jobs' and outside groups' cgroups; and parses `dashboard.yaml`.
+"""Reads the dashboard's live inputs, read-only: the state database, the front door's counts, each model server, this machine's use, the jobs', the coding sessions' and the outside groups' cgroups.
 
-Depends on: pastore.dashboard.shapes, hosts (the HTTP call, model facts), manifest (a CPU job's needs), placement (the memory ask), policy (PolicyCache, URL, gateway_name_ok), policy_fields, spec, state (open_state, read-only), PyYAML and stdlib; every outside call is a field of `Seams`.
+Depends on: pastore.dashboard.shapes, usage and sessions, pastore.hosts (the HTTP call, model facts), manifest (a CPU job's needs), placement (the memory ask), policy (PolicyCache), spec, state (open_state, read-only) and stdlib; every outside call is a field of `Seams`.
 """
 
 import errno
@@ -19,9 +19,9 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-import yaml
-
+from pastore.dashboard.sessions import coding_cgroups
 from pastore.dashboard.shapes import (
+    SESSIONS,
     UNSEEN,
     CallQueue,
     Collect,
@@ -38,6 +38,14 @@ from pastore.dashboard.shapes import (
     Settings,
     StateView,
 )
+from pastore.dashboard.usage import (
+    RATE_SPAN,
+    TICK_FIELDS,
+    Ticks,
+    busy_cpus,
+    card_memory,
+    ticks_of,
+)
 from pastore.hosts import (
     PROBE_TIMEOUT_S,
     HostError,
@@ -51,17 +59,14 @@ from pastore.hosts import (
 )
 from pastore.manifest import ManifestError, load_manifest
 from pastore.placement import ModelFacts, card_bytes, kv_bytes_per_slot, need_bytes
-from pastore.policy import URL, Policy, PolicyCache, PolicyError, gateway_name_ok
-from pastore.policy_fields import CRAFTED, NoAliasLoader, check_fields, matching
-from pastore.spec import GIB, WORKSTATION, Host, Needs, Pair, canonical_model
+from pastore.policy import Policy, PolicyCache, PolicyError
+from pastore.spec import GIB, WORKSTATION, Host, Level, Needs, Pair, SourceRule, canonical_model
 from pastore.state import RunRow, State, StateError, default_paths, open_state
 
 MODELS_EVERY = timedelta(seconds=15)  # each ask is a line in that machine's Ollama log
-RATE_SPAN = timedelta(seconds=60)  # further apart, an old average would read as the use now
 COMMAND_TIMEOUT_S = 5.0
 RECENT_RUNS = 10
 IDLE_MAX = 80
-MIB = 1024**2
 MEMINFO = Path("/proc/meminfo")
 STAT = Path("/proc/stat")
 OWN_CGROUP = Path("/proc/self/cgroup")
@@ -72,107 +77,12 @@ VRAM_QUERY = (
 )
 JOBS_SLICE = Path("heavy.slice/heavy-jobs.slice")  # systemd nests a-b.slice inside a.slice
 USER_MANAGER = re.compile(r"^0::/(.*?user@\d+\.service)(?:/|$)", re.MULTILINE)
-CGROUP_PART = re.compile(r"[A-Za-z0-9@:._*\\-]+")
-GROUP_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 @:._+-]{0,63}")
 
 RunCommand = Callable[[Sequence[str], float], subprocess.CompletedProcess[str]]
 
 
-class SettingsError(ValueError):
-    """`dashboard.yaml` is unreadable or invalid; the message lists every problem."""
-
-
 class Unread(Exception):
     """A source could not be read; the message is the short reason the page shows."""
-
-
-def _gateway_url(value: object) -> str:
-    url = matching(URL, "http://<host>:<port> (no path or credentials)")(value)
-    match = URL.fullmatch(url)
-    if match is None or not 0 < int(match[2]) < 65536:
-        raise ValueError(f"needs a port from 1 to 65535, got {value!r}")
-    return url.rstrip("/")
-
-
-def _names(value: object) -> tuple[str, ...]:
-    if not isinstance(value, list):
-        raise ValueError("must be a list of host names")
-    bad = [name for name in value if not isinstance(name, str) or not gateway_name_ok(name)]
-    if bad:
-        raise ValueError(f"must be bare host names (no scheme, port, path or IP), got {bad!r}")
-    return tuple(name.lower() for name in value)
-
-
-def _cgroup_ok(value: object) -> bool:
-    """A relative cgroup path of plain names; `*` within a name only, so no match walks the tree."""
-    return isinstance(value, str) and all(
-        CGROUP_PART.fullmatch(part) and part not in (".", "..") and "**" not in part
-        for part in value.split("/")
-    )
-
-
-def _cgroups(value: object) -> tuple[str, ...]:
-    if not isinstance(value, list) or not value:
-        raise ValueError("must be a non-empty list of cgroup paths")
-    bad = [path for path in value if not _cgroup_ok(path)]
-    if bad:
-        raise ValueError(
-            f"must be paths under the cgroup root (relative, no '..', '*' but not '**'), got {bad!r}"
-        )
-    return tuple(value)
-
-
-def _groups(value: object) -> tuple[GroupRule, ...]:
-    if not isinstance(value, list):
-        raise ValueError("must be a list of groups, each with name and cgroups")
-    shape = {"name": matching(GROUP_NAME, "a short plain name"), "cgroups": _cgroups}
-    problems: list[str] = []
-    parsed = [check_fields(f"groups[{i}]", raw, shape, problems) for i, raw in enumerate(value)]
-    rules = tuple(GroupRule(**fields) for fields in parsed if fields is not None)
-    names = [rule.name for rule in rules]
-    problems += [
-        f"{name!r} is listed twice" for name in dict.fromkeys(names) if names.count(name) > 1
-    ]
-    if problems:
-        raise ValueError("; ".join(problems))
-    return rules
-
-
-SETTINGS: Mapping[str, Callable[[object], Any]] = {
-    "gateway_url": _gateway_url,
-    "names": _names,
-    "groups": _groups,
-}
-
-
-def _parse_settings(text: str) -> Settings:
-    raw = yaml.load(text, Loader=NoAliasLoader)
-    if raw is None:  # only comments
-        return Settings()
-    present = SETTINGS
-    if isinstance(raw, dict):  # every key is optional
-        present = {key: check for key, check in SETTINGS.items() if key in raw}
-    problems: list[str] = []
-    fields = check_fields("dashboard settings", raw, present, problems)
-    if fields is None:
-        raise SettingsError("; ".join(problems))
-    return Settings(**fields)
-
-
-def load_settings(path: Path | None) -> Settings:
-    """Parse `dashboard.yaml`; no path or no file gives the defaults, an invalid file raises SettingsError naming every problem."""
-    if path is None:
-        return Settings()
-    try:
-        return _parse_settings(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return Settings()
-    except (OSError, UnicodeDecodeError) as exc:
-        raise SettingsError(f"cannot read {path}: {exc}") from exc
-    except yaml.YAMLError as exc:
-        raise SettingsError(f"invalid YAML in {path}: {exc}") from exc
-    except CRAFTED as exc:
-        raise SettingsError(f"invalid {path}: {type(exc).__name__}: {exc}") from exc
 
 
 REASONS: tuple[tuple[type[Exception], str], ...] = (
@@ -209,6 +119,7 @@ class Seams:
     run: RunCommand
     read_text: Callable[[Path], str]
     glob_dirs: Callable[[Path, str], Iterable[Path]]
+    coding_cgroups: Callable[[Sequence[SourceRule]], Iterable[str]]
     cgroup_root: Path
 
 
@@ -220,13 +131,13 @@ class _Mark:
     used: Mapping[Path, int]
 
 
-def _rate(last: _Mark | None, mark: _Mark) -> float | None:
-    """CPUs busy between two readings at most RATE_SPAN apart; a cgroup that is new, or started again, since the last one counts from zero."""
+def _rate(last: _Mark | None, mark: _Mark, joined: bool = False) -> float | None:
+    """CPUs busy between two readings at most RATE_SPAN apart; a cgroup started, or started again, since the last one counts from zero, unless a new one may have run before it `joined`."""
     if last is None or not timedelta(0) < mark.at - last.at <= RATE_SPAN:
         return None
     spent = 0
     for path, used in mark.used.items():
-        before = last.used.get(path, 0)
+        before = last.used.get(path, used if joined else 0)
         spent += used - before if used >= before else used
     return spent / 1e6 / (mark.at - last.at).total_seconds()
 
@@ -313,14 +224,13 @@ def _memory(text: str) -> tuple[int, int]:
     return total - int(found["MemAvailable"]) * 1024, total
 
 
-def _cpu_ticks(text: str) -> tuple[int, int, int]:
-    """/proc/stat as (busy ticks, all ticks, CPUs); idle and I/O wait are not busy, guest time is already in user."""
+def _cpu_ticks(text: str, now: datetime) -> Ticks:
+    """/proc/stat as this machine's CPU counters."""
     rows = [line.split() for line in text.splitlines() if line.startswith("cpu")]
-    whole = next((row[1:9] for row in rows if row[0] == "cpu"), [])
-    if len(whole) != 8 or not all(tick.isdigit() for tick in whole):
+    whole = next((row[1 : TICK_FIELDS + 1] for row in rows if row[0] == "cpu"), [])
+    if len(whole) != TICK_FIELDS or not all(tick.isdigit() for tick in whole):
         raise Unread("CPU figures not readable")
-    ticks = [int(tick) for tick in whole]
-    return sum(ticks) - ticks[3] - ticks[4], sum(ticks), len(rows) - 1
+    return ticks_of([int(tick) for tick in whole], len(rows) - 1, now)
 
 
 def _is_gone(exc: OSError) -> bool:
@@ -339,9 +249,9 @@ class Collector:
         self._asked: dict[str, tuple[datetime, Reading[HostModels]]] = {}
         self._kv: dict[tuple[str, str, int], KvShape | None] = {}
         self._loaded_seen: dict[tuple[str, str], int] = {}
-        self._ticks: tuple[int, int, datetime] | None = None
+        self._ticks: Ticks | None = None
         self._job_marks: dict[str, _Mark] = {}
-        self._group_marks: dict[str, _Mark] = {}
+        self._group_marks: dict[str | None, _Mark] = {}
 
     def collect(self, now: datetime) -> Inputs:
         """Read every source; one that fails gives its last good reading or a reason, and never stops the others."""
@@ -357,6 +267,7 @@ class Collector:
                 for rule in self._settings.groups
             )
             policy = self._policy()
+            groups += self._session_line(policy, now)
             hosts = () if policy is None else tuple(policy.hosts.values())
             state = self._read("state", now, partial(self._state, policy))
             return Inputs(
@@ -371,6 +282,13 @@ class Collector:
                 models={host.name: self._models(host, policy, now) for host in hosts},
                 groups=groups,
             )
+
+    def _session_line(self, policy: Policy | None, now: datetime) -> tuple[Group, ...]:
+        """The coding sessions as one more group, when the policy says how to tell one."""
+        if policy is None or all(rule.level is not Level.CODING for rule in policy.sources):
+            return ()
+        reading = self._read("sessions", now, partial(self._sessions, policy, now))
+        return (Group(SESSIONS, WORKSTATION, reading),)
 
     def _read[T](self, source: str, now: datetime, read: Callable[[], T]) -> Reading[T]:
         """The source read now, else its last good reading unchanged, else no value and the reason."""
@@ -461,27 +379,19 @@ class Collector:
                 return
 
     def _usage(self, now: datetime) -> HostUsage:
-        """This machine's use; `cpus` is the busy share of the ticks since a reading at most RATE_SPAN ago, times the CPUs."""
-        busy, total, count = _cpu_ticks(self._seams.read_text(STAT))
+        """This machine's use; its CPU figure needs a reading at most RATE_SPAN ago."""
+        ticks = _cpu_ticks(self._seams.read_text(STAT), now)
         used, memory = _memory(self._seams.read_text(MEMINFO))
-        last, self._ticks = self._ticks, (busy, total, now)
-        cpus = None
-        if last is not None and total > last[1] and timedelta(0) < now - last[2] <= RATE_SPAN:
-            share = (busy - last[0]) / (total - last[1])
-            cpus = min(max(share, 0.0), 1.0) * count  # the kernel's I/O wait counter can step back
-        vram_used, vram_total = self._vram()
-        return HostUsage(cpus, count, used, memory, vram_used, vram_total)
+        last, self._ticks = self._ticks, ticks
+        return HostUsage(busy_cpus(last, ticks), ticks.cpus, used, memory, *self._vram())
 
     def _vram(self) -> tuple[int | None, int | None]:
         """The cards' used and total bytes from nvidia-smi, or two None when it fails."""
         try:
             done = self._seams.run(VRAM_QUERY, COMMAND_TIMEOUT_S)
-            rows = [[int(v) for v in line.split(",")] for line in done.stdout.splitlines()]
-        except (OSError, subprocess.SubprocessError, ValueError):
+        except (OSError, subprocess.SubprocessError):
             return None, None
-        if done.returncode != 0 or not rows or any(len(row) != 2 for row in rows):
-            return None, None
-        return sum(row[0] for row in rows) * MIB, sum(row[1] for row in rows) * MIB
+        return card_memory(done.stdout.splitlines()) if done.returncode == 0 else (None, None)
 
     def _cgroup(self, path: Path) -> tuple[int, int | None] | None:
         """One cgroup's CPU microseconds and memory bytes (None: not counted there), or None when it is gone."""
@@ -534,18 +444,28 @@ class Collector:
         return usage
 
     def _group(self, rule: GroupRule, now: datetime) -> GroupUsage:
-        """The summed use of every cgroup the rule matches; not active when none does."""
+        """The summed use of every cgroup the rule matches."""
         root = self._seams.cgroup_root
         dirs = {path for pattern in rule.cgroups for path in self._seams.glob_dirs(root, pattern)}
+        return self._sum(rule.name, dirs, now)
+
+    def _sessions(self, policy: Policy, now: datetime) -> GroupUsage:
+        """The summed use of every cgroup that holds a coding session; what a cgroup used before a session came to it is not counted."""
+        root = self._seams.cgroup_root
+        dirs = {root / path for path in self._seams.coding_cgroups(policy.sources)}
+        return self._sum(None, dirs, now)
+
+    def _sum(self, name: str | None, dirs: set[Path], now: datetime) -> GroupUsage:
+        """The cgroups' use together, not active when none is left; `name` keeps its marks, None those of the coding sessions."""
         # a cgroup's figures already hold those of the cgroups under it
         outer = [path for path in dirs if dirs.isdisjoint(path.parents)]
         found = {path: use for path in outer if (use := self._cgroup(path)) is not None}
         if not found:
-            self._group_marks.pop(rule.name, None)
+            self._group_marks.pop(name, None)
             return GroupUsage(None, None, active=False)
         mark = _Mark(now, {path: used for path, (used, _) in found.items()})
-        cpus = _rate(self._group_marks.get(rule.name), mark)
-        self._group_marks[rule.name] = mark
+        cpus = _rate(self._group_marks.get(name), mark, joined=name is None)
+        self._group_marks[name] = mark
         memory = [mem for _, mem in found.values() if mem is not None]
         return GroupUsage(cpus, sum(memory) if len(memory) == len(found) else None)
 
@@ -575,6 +495,7 @@ def live_collector(policy_path: Path, settings: Settings, home: Path) -> Collect
         run=_run_command,
         read_text=Path.read_text,
         glob_dirs=_glob_dirs,
+        coding_cgroups=coding_cgroups,
         cgroup_root=Path("/sys/fs/cgroup"),
     )
     return Collector(seams, settings).collect

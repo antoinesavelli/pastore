@@ -1,18 +1,22 @@
 """`python -m pastore.dashboard`: bind the real clock and stdout, then serve the live readers' snapshot or a recorded one.
 
-Depends on: pastore.dashboard.server, .shapes and .snapshot, pastore.policy, aiohttp.web; pastore.dashboard.readers in live mode only.
+Depends on: pastore.dashboard.server, .shapes, .snapshot, .rules and .remote, pastore.policy, aiohttp.web; pastore.dashboard.readers and .settings in live mode only.
 """
 
 import argparse
 import json
 import sys
+from collections.abc import Callable
+from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 
 from aiohttp import web
 
+from pastore.dashboard.remote import live_link, with_executor
+from pastore.dashboard.rules import Alert, log_line, warnings
 from pastore.dashboard.server import make_app
-from pastore.dashboard.shapes import Build, Collect, Inputs, Reading, Snapshot
+from pastore.dashboard.shapes import Build, Collect, Inputs, Limits, Reading, Snapshot
 from pastore.dashboard.snapshot import build_snapshot
 from pastore.policy import PolicyError
 
@@ -24,15 +28,36 @@ def _log(line: str) -> None:
     print(line, flush=True)
 
 
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def warned(build: Build, limits: Limits, log: Callable[[str], None]) -> Build:
+    """The build function with the current warnings added to its snapshot; each is logged once, when it begins."""
+    active: tuple[Alert, ...] = ()
+
+    def built(inputs: Inputs, now: datetime) -> Snapshot:
+        nonlocal active
+        snapshot = build(inputs, now)
+        active = warnings(snapshot, limits, active)
+        for alert in active:
+            if alert.new:
+                log(log_line(alert))
+        return {**snapshot, "warnings": [asdict(alert) for alert in active]}
+
+    return built
+
+
 def _live(policy: Path, settings_path: Path | None) -> tuple[Collect, Build, tuple[str, ...]]:
-    """The live readers, the snapshot function and the host names of the settings file."""
-    from pastore.dashboard.readers import (
-        live_collector,
-        load_settings,
-    )
+    """The live readers, with the second machine's when an alias is set, the snapshot with its warnings, and the host names of the settings file."""
+    from pastore.dashboard.readers import live_collector
+    from pastore.dashboard.settings import load_settings
 
     settings = load_settings(settings_path)
-    return live_collector(policy, settings, Path.home()), build_snapshot, settings.names
+    collect = live_collector(policy, settings, Path.home())
+    if settings.executor_ssh:
+        collect = with_executor(collect, live_link(settings.executor_ssh, _now).read)
+    return collect, warned(build_snapshot, settings.limits, _log), settings.names
 
 
 def _recorded(path: Path) -> tuple[Collect, Build, tuple[str, ...]]:
@@ -72,7 +97,7 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError, PolicyError) as exc:
         print(f"pastore dashboard: {' '.join(str(exc).split())}", file=sys.stderr)
         return 2
-    app = make_app(collect, build, lambda: datetime.now(UTC), names, _log)
+    app = make_app(collect, build, _now, names, _log)
     _log(f"dashboard listening {args.host}:{args.port} source={args.fixture or args.policy}")
     web.run_app(
         app,

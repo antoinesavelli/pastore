@@ -1,4 +1,4 @@
-"""Loads the dashboard fixture (a fixed time, the snapshot function's inputs, the snapshot they must give) and derives its unread and stale variants.
+"""Loads the dashboard fixture (a fixed time, the snapshot function's inputs, the snapshot they must give, its warnings) and derives its unread and stale variants.
 
 Depends on: pastore.dashboard.shapes; tests/fixtures/dashboard/current.json.
 """
@@ -84,9 +84,18 @@ def parse_inputs(raw: Mapping[str, Any]) -> Inputs:
 
 
 def load() -> tuple[Inputs, datetime, dict[str, Any]]:
-    """The recorded fixture as (inputs, its fixed time, the expected snapshot): every source current but the executor's use."""
+    """The recorded fixture as (inputs, its fixed time, the snapshot the pure function must give): every source current."""
     raw = json.loads(CURRENT_FILE.read_text(encoding="utf-8"))
+    del raw["snapshot"]["warnings"]  # the entry point adds them
     return parse_inputs(raw["inputs"]), datetime.fromisoformat(raw["now"]), raw["snapshot"]
+
+
+def recorded_warnings() -> list[dict[str, Any]]:
+    """The warnings the recorded snapshot carries for the preview."""
+    warnings: list[dict[str, Any]] = json.loads(CURRENT_FILE.read_text(encoding="utf-8"))[
+        "snapshot"
+    ]["warnings"]
+    return warnings
 
 
 def unread() -> tuple[Inputs, datetime]:

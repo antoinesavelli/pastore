@@ -64,7 +64,8 @@ def _stamp[T](reading: Reading[T] | None, now: datetime) -> dict[str, object]:
     if reading is None or reading.value is None or reading.read_at is None:
         reason = (reading.reason if reading else "") or NOT_MEASURED
         return {"state": UNREAD, "read_at": None, "reason": reason}
-    state = STALE if now - reading.read_at > STALE_AFTER else CURRENT
+    # a reading dated after now by more than that is as wrong as an old one: the clock was set back
+    state = STALE if abs(now - reading.read_at) > STALE_AFTER else CURRENT
     return {"state": state, "read_at": _iso(reading.read_at), "reason": ""}
 
 

@@ -25,7 +25,9 @@ SINGLE_CALLS = "not reported by the front door"
 NOT_SEPARATE = "not measured separately"
 NOT_MEASURED = "not measured"
 NEEDS_SECOND = "needs a second reading"
+CONNECTING = "connecting"
 SAMPLE_DATA = "sample data"
+SESSIONS = "Claude coding sessions"
 
 
 @dataclass(frozen=True)
@@ -156,12 +158,22 @@ class GroupRule:
 
 
 @dataclass(frozen=True)
+class Limits:
+    """When the page warns: a job ready for longer than this, or a real use more than this far above its ask."""
+
+    waiting_minutes: int = 360
+    over_ask_percent: int = 10
+
+
+@dataclass(frozen=True)
 class Settings:
     """The private `dashboard.yaml`: every field has a default, so the file may be absent."""
 
     gateway_url: str = "http://127.0.0.1:11434"
     names: tuple[str, ...] = ()
     groups: tuple[GroupRule, ...] = ()
+    executor_ssh: str = ""  # empty: the second host's use is not read
+    limits: Limits = Limits()
 
 
 Collect = Callable[[datetime], Inputs]

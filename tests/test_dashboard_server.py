@@ -1,4 +1,4 @@
-"""Pins the dashboard's server, page and entry point: GET only, the headers, the Host check, one shared collection, a page that holds no snapshot text.
+"""Pins the dashboard's server, page and entry point: GET only, the headers, the Host check, one shared collection, a page that holds no snapshot text, the warnings in the snapshot and the log.
 
 Depends on: pastore.dashboard.server, page and __main__, tests.dashboard_fixtures, tests.gateway_fakes.serve, aiohttp and pytest; binds 127.0.0.1 port 0 only.
 """
@@ -22,8 +22,17 @@ import pytest
 from aiohttp import web
 
 from pastore.dashboard import __main__ as entry
-from pastore.dashboard import page, server
-from pastore.dashboard.shapes import SAMPLE_DATA, HostModels, Inputs, Reading, Settings, StateView
+from pastore.dashboard import page, rules, server
+from pastore.dashboard.shapes import (
+    CONNECTING,
+    SAMPLE_DATA,
+    HostModels,
+    Inputs,
+    Limits,
+    Reading,
+    Settings,
+    StateView,
+)
 from pastore.dashboard.snapshot import build_snapshot
 from pastore.policy import PolicyError
 from tests import dashboard_fixtures as fixtures
@@ -46,6 +55,7 @@ HEADERS = {
 }
 METHODS = ("POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
 NOW = datetime(2026, 1, 15, 12, 0, tzinfo=UTC)
+EXECUTOR = "executor"  # the second machine in this file's pretend policy
 HOSTILE = ("<script>alert(1)</script>", '"><img src=x onerror=y>')
 
 
@@ -408,6 +418,32 @@ def test_the_script_only_touches_elements_the_page_has() -> None:
     assert ids and ids <= set(re.findall(r'id="([^"]*)"', page.PAGE))
 
 
+def test_everything_that_sticks_to_the_top_is_in_one_box_so_nothing_overlaps() -> None:
+    """Two elements stuck at the same height cover each other when the page is scrolled."""
+    assert re.findall(r"^(.*?) \{[^}]*position: (?:sticky|fixed)", page.STYLE, re.MULTILINE) == [
+        "#notices"
+    ]
+    box = page.PAGE.partition('<div id="notices">')[2].partition("</div>")[0]
+    assert re.findall(r'id="([^"]*)"', box) == ["problem", "warnings"]
+    assert "className" not in page.SCRIPT.partition("function showScheduler")[2]
+
+
+def test_the_page_has_words_for_every_kind_of_warning() -> None:
+    kinds = {
+        rules.SCHEDULER_DOWN,
+        rules.UNREACHABLE,
+        rules.SOURCE_STALE,
+        rules.SOURCE_UNREAD,
+        rules.GROUP_STALE,
+        rules.GROUP_UNREAD,
+        rules.JOB_OVER_ASK,
+        rules.MODEL_OVER_ASK,
+        rules.JOB_WAITING,
+    }
+    worded = page.SCRIPT.partition("const WARNINGS = new Map([")[2].partition("]);")[0]
+    assert set(re.findall(r'^  \["([^"]*)", ', worded, re.MULTILINE)) == kinds
+
+
 def test_a_hostile_name_stays_a_json_string_and_never_reaches_html() -> None:
     """The names come back unchanged from `/snapshot.json`; every other route, 404 included, answers what it answers with harmless names."""
     given, _, _ = fixtures.load()
@@ -459,8 +495,12 @@ def served(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     return seen
 
 
-def fake_readers(monkeypatch: pytest.MonkeyPatch, **functions: Any) -> None:
-    monkeypatch.setitem(sys.modules, "pastore.dashboard.readers", SimpleNamespace(**functions))
+def fake_readers(monkeypatch: pytest.MonkeyPatch, load_settings: Any, live_collector: Any) -> None:
+    """Stand-ins for the two modules live mode loads."""
+    readers = SimpleNamespace(live_collector=live_collector)
+    monkeypatch.setitem(sys.modules, "pastore.dashboard.readers", readers)
+    settings = SimpleNamespace(load_settings=load_settings)
+    monkeypatch.setitem(sys.modules, "pastore.dashboard.settings", settings)
 
 
 async def fetch(app: web.Application, path: str, host: str = "localhost") -> tuple[int, str]:
@@ -517,6 +557,75 @@ def test_live_mode_wires_the_readers_the_settings_names_and_the_log(
     asyncio.run(scenario())
     assert capsys.readouterr().out.splitlines()[-1] == "GET /"
     assert collector.calls == []
+
+
+def silent(given: Inputs) -> Inputs:
+    """The fixture with its dispatcher gone quiet."""
+    view = given.state.value
+    assert view is not None
+    return replace(given, state=replace(given.state, value=replace(view, beat=None)))
+
+
+def test_each_warning_is_in_the_snapshot_while_it_lasts_and_in_the_log_once() -> None:
+    given, now, expected = fixtures.load()
+    log: list[str] = []
+    build = entry.warned(build_snapshot, Limits(), log.append)
+
+    def kinds(inputs: Inputs) -> list[tuple[Any, Any]]:
+        snapshot: Any = build(inputs, now)
+        return [(row["kind"], row["new"]) for row in snapshot["warnings"]]
+
+    usual = ["model-over-ask", "job-waiting"]
+    assert kinds(given) == [(kind, True) for kind in usual]
+    assert {**build(given, now), "warnings": None} == {**expected, "warnings": None}
+    assert build(given, now)["warnings"] == fixtures.recorded_warnings()
+    assert kinds(silent(given))[0] == ("scheduler-down", True)
+    assert kinds(silent(given))[0] == ("scheduler-down", False)
+    assert kinds(given) == [(kind, False) for kind in usual]
+    assert [json.loads(line.removeprefix("warning "))["kind"] for line in log] == [
+        *usual,
+        "scheduler-down",
+    ]
+    assert kinds(silent(given))[0] == ("scheduler-down", True), "it ended, so it is new again"
+    assert len(log) == 4
+
+
+@pytest.mark.parametrize("alias", ["", "second-host"])
+def test_live_mode_reads_the_second_machine_only_with_an_alias_and_serves_the_warnings(
+    alias: str,
+    served: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    given, now, _ = fixtures.load()
+    collector = Collector(replace(given, usage={"workstation": given.usage["workstation"]}))
+    linked: list[str] = []
+    monkeypatch.setattr(
+        entry, "_now", lambda: now
+    )  # the recorded readings are current at their own time
+
+    def live_link(name: str, clock: Callable[[], datetime]) -> SimpleNamespace:
+        assert clock().tzinfo is UTC
+        linked.append(name)
+        return SimpleNamespace(read=lambda now: Reading(reason=CONNECTING))
+
+    monkeypatch.setattr(entry, "live_link", live_link)
+    fake_readers(
+        monkeypatch,
+        load_settings=lambda path: Settings(executor_ssh=alias, limits=Limits(1, 10)),
+        live_collector=lambda policy, settings, home: collector,
+    )
+    assert entry.main(["--policy", "p.yaml"]) == 0
+    assert linked == ([alias] if alias else [])
+    status, text = asyncio.run(fetch(served["app"], "/snapshot.json"))
+    snapshot = json.loads(text)
+    reasons = {row["name"]: row["reason"] for row in snapshot["sources"]}
+    assert status == 200
+    assert reasons[f"usage:{EXECUTOR}"] == (CONNECTING if alias else "not measured")
+    waits = {row["limit"] for row in snapshot["warnings"] if row["kind"] == "job-waiting"}
+    assert waits == {1.0}, "the settings' own limit"
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith("warning ")]
+    assert len(lines) == len(snapshot["warnings"]) > 0
 
 
 @pytest.mark.parametrize("argv", [[], ["--policy", "p", "--fixture", "f"], ["--settings", "s"]])

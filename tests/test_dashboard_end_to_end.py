@@ -1,6 +1,6 @@
 """The dashboard's three parts joined: a pretend machine read by the real readers, built by the real snapshot function, served by the real app.
 
-Depends on: pastore.dashboard readers, snapshot, server and __main__; tests.test_dashboard_readers (the pretend machine), tests.test_dashboard_server (the clock), tests.gateway_fakes.serve.
+Depends on: pastore.dashboard readers, remote, snapshot, rules, server and __main__; tests.test_dashboard_readers (the pretend machine), tests.test_dashboard_server (the clock), tests.gateway_fakes.serve.
 """
 
 import asyncio
@@ -12,20 +12,23 @@ import aiohttp
 import pytest
 
 from pastore.dashboard import __main__ as entry
+from pastore.dashboard.remote import Link, LinkSeams, with_executor
 from pastore.dashboard.server import make_app
-from pastore.dashboard.shapes import GIB, NEEDS_SECOND
+from pastore.dashboard.shapes import GIB, NEEDS_SECOND, SESSIONS, Limits
 from pastore.dashboard.snapshot import build_snapshot
 from pastore.spec import WORKSTATION
 from tests.gateway_fakes import serve
 from tests.test_dashboard_readers import JOBS, World, run_row
+from tests.test_dashboard_remote import FakeChild, line
 from tests.test_dashboard_server import Clock
 
 SCOPE = JOBS / "pastore-r1.scope"
+EXECUTOR = "executor"  # the second machine in this file's pretend policy
 
 
-def _host(snapshot: dict[str, Any], band: str) -> dict[str, Any]:
+def _host(snapshot: dict[str, Any], band: str, name: str = WORKSTATION) -> dict[str, Any]:
     hosts = next(b["hosts"] for b in snapshot["bands"] if b["id"] == band)
-    found: dict[str, Any] = next(h for h in hosts if h["host"] == WORKSTATION)
+    found: dict[str, Any] = next(h for h in hosts if h["host"] == name)
     return found
 
 
@@ -83,6 +86,70 @@ def test_a_running_job_reaches_the_served_snapshot_and_the_database_is_untouched
     asyncio.run(asyncio.wait_for(scenario(), 30))
     assert (world.paths.db.read_bytes(), world.paths.db.stat().st_mtime_ns) == before
     assert log == []
+
+
+def test_the_second_machine_the_sessions_and_a_warning_reach_the_served_snapshot(
+    tmp_path: Path,
+) -> None:
+    """Checks 24, 26 and 27 across the units: a fake connection fills the executor's bars, the sessions have their line, a job over its ask is warned of and logged once in three polls."""
+    world = World(tmp_path)
+    world.know_sessions()
+    world.sessions = {"tab-1.scope"}
+    world.cgroup("tab-1.scope", 0, GIB)
+    world.write_state(run_row("r1"))
+    world.cgroup(SCOPE, 0, 4 * GIB)
+    clock, log, threads = Clock(), list[str](), list[Any]()
+
+    class Told(FakeChild):
+        """One line, then the clock moves until nobody has asked for long enough."""
+
+        def __init__(self) -> None:
+            self.stopped, self._left = 0, [line()]
+
+        def read(self, timeout_s: float) -> bytes:
+            if self._left:
+                return self._left.pop()
+            clock.move(121)
+            raise TimeoutError
+
+    seams = LinkSeams(clock, lambda argv, script: Told(), lambda s: None, threads.append)
+    link = Link("second-host", seams)
+    collect = with_executor(world.collector().collect, link.read)
+    app = make_app(
+        collect, entry.warned(build_snapshot, Limits(), log.append), clock, (), log.append
+    )
+
+    async def scenario() -> list[dict[str, Any]]:
+        runner, url = await serve(app)
+        polls = []
+        try:
+            async with aiohttp.ClientSession() as session:
+                for _ in range(3):
+                    async with session.get(url + "/snapshot.json") as reply:
+                        polls.append(json.loads(await reply.text()))
+                    if len(polls) == 1:
+                        link._lines(Told())  # what the thread would do
+                        clock.move(-121)
+                    clock.move(5)
+        finally:
+            await runner.cleanup()
+        return polls
+
+    first, second, _ = asyncio.run(asyncio.wait_for(scenario(), 30))
+    assert len(threads) == 1
+    assert _host(first, "cpu", EXECUTOR)["machine"]["reason"] == "connecting"
+    machine = _host(second, "cpu", EXECUTOR)["machine"]
+    assert (machine["state"], machine["mem_used_gib"]) == ("current", 8.0)
+    [sessions] = _host(second, "outside")["groups"]
+    assert (sessions["name"], sessions["cpus"], sessions["mem_gib"]) == (SESSIONS, 0.0, 1.0)
+    over = {"kind": "job-over-ask", "name": "demo/tests", "host": WORKSTATION, "run_id": "r1"}
+    figures = {"value": 4.0, "limit": 3.0, "unit": "GiB"}
+    [warning] = [row for row in first["warnings"] if row["kind"] == "job-over-ask"]
+    assert warning == {**over, **figures, "model": "", "new": True}
+    assert [row["new"] for row in second["warnings"]] == [False] * len(first["warnings"])
+    assert [entry_line for entry_line in log if "job-over-ask" in entry_line] == [
+        f"warning {json.dumps({**over, **figures})}"
+    ]
 
 
 def test_a_bad_settings_file_stops_the_start_with_exit_2_before_anything_is_read(

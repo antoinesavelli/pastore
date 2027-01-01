@@ -60,7 +60,7 @@
       "ref": "third/tests",
       "model": "",
       "status": "pending",
-      "ready_since": "2026-01-15T11:52:00+00:00",
+      "ready_since": "2026-01-15T04:00:00+00:00",
       "cpus": 1,
       "mem_bytes": 1073741824
      },
@@ -152,7 +152,7 @@
       "embed:latest": 1610612736
      },
      "estimates": {
-      "alpha:24b": 18468359372,
+      "alpha:24b": 17072495001,
       "beta:8b": 7730941132,
       "embed:latest": 1610612736
      }
@@ -190,9 +190,16 @@
     }
    },
    "executor": {
-    "read_at": null,
-    "reason": "not measured",
-    "value": null
+    "read_at": "2026-01-15T11:59:57+00:00",
+    "reason": "",
+    "value": {
+     "cpus": 0.6,
+     "cpu_count": 12,
+     "mem_used_bytes": 7516192768,
+     "mem_total_bytes": 34359738368,
+     "vram_used_bytes": 1717986918,
+     "vram_total_bytes": 8589934592
+    }
    }
   },
   "job_usage": {
@@ -247,7 +254,7 @@
     }
    },
    {
-    "name": "coding sessions",
+    "name": "Claude coding sessions",
     "host": "workstation",
     "usage": {
      "read_at": "2026-01-15T11:59:57+00:00",
@@ -328,7 +335,7 @@
       "models": [
        {
         "name": "alpha:24b",
-        "estimate_gib": 17.2,
+        "estimate_gib": 15.9,
         "ask_gib": 18.1,
         "real_gib": 18.1
        }
@@ -344,7 +351,7 @@
         "ended_at": null,
         "ask": {
          "vram_gib": 18.1,
-         "estimate_gib": 17.2
+         "estimate_gib": 15.9
         },
         "real": {
          "vram_gib": 18.1
@@ -368,16 +375,16 @@
        "reason": ""
       },
       "machine": {
-       "cpus": null,
+       "cpus": 0.6,
        "cpus_note": "",
-       "cpu_count": null,
-       "mem_used_gib": null,
-       "mem_total_gib": null,
-       "vram_used_gib": null,
-       "vram_total_gib": null,
-       "state": "unread",
-       "read_at": null,
-       "reason": "not measured"
+       "cpu_count": 12,
+       "mem_used_gib": 7.0,
+       "mem_total_gib": 32.0,
+       "vram_used_gib": 1.6,
+       "vram_total_gib": 8.0,
+       "state": "current",
+       "read_at": "2026-01-15T11:59:57+00:00",
+       "reason": ""
       },
       "calls": {
        "slots": 4,
@@ -500,16 +507,16 @@
        "mem_gib": 0.0
       },
       "machine": {
-       "cpus": null,
+       "cpus": 0.6,
        "cpus_note": "",
-       "cpu_count": null,
-       "mem_used_gib": null,
-       "mem_total_gib": null,
-       "vram_used_gib": null,
-       "vram_total_gib": null,
-       "state": "unread",
-       "read_at": null,
-       "reason": "not measured"
+       "cpu_count": 12,
+       "mem_used_gib": 7.0,
+       "mem_total_gib": 32.0,
+       "vram_used_gib": 1.6,
+       "vram_total_gib": 8.0,
+       "state": "current",
+       "read_at": "2026-01-15T11:59:57+00:00",
+       "reason": ""
       },
       "running": []
      }
@@ -518,7 +525,7 @@
      {
       "ref": "third/tests",
       "model": "",
-      "ready_since": "2026-01-15T11:52:00+00:00",
+      "ready_since": "2026-01-15T04:00:00+00:00",
       "ask": {
        "cpus": 1,
        "mem_gib": 1.0
@@ -580,7 +587,7 @@
         "reason": ""
        },
        {
-        "name": "coding sessions",
+        "name": "Claude coding sessions",
         "cpus": 1.2,
         "cpus_note": "",
         "mem_gib": 9.0,
@@ -631,9 +638,9 @@
    },
    {
     "name": "usage:executor",
-    "state": "unread",
-    "read_at": null,
-    "reason": "not measured"
+    "state": "current",
+    "read_at": "2026-01-15T11:59:57+00:00",
+    "reason": ""
    }
   ],
   "recent": [
@@ -645,6 +652,30 @@
     "status": "done",
     "started_at": "2026-01-15T11:00:00+00:00",
     "ended_at": "2026-01-15T11:05:00+00:00"
+   }
+  ],
+  "warnings": [
+   {
+    "kind": "model-over-ask",
+    "name": "alpha:24b",
+    "model": "",
+    "host": "workstation",
+    "run_id": "",
+    "value": 18.1,
+    "limit": 15.9,
+    "unit": "GiB",
+    "new": false
+   },
+   {
+    "kind": "job-waiting",
+    "name": "third/tests",
+    "model": "",
+    "host": "",
+    "run_id": "",
+    "value": 480.0,
+    "limit": 360.0,
+    "unit": "minutes",
+    "new": false
    }
   ]
  }

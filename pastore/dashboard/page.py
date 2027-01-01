@@ -21,7 +21,10 @@ PAGE = f"""<!DOCTYPE html>
 <noscript><p>This page needs JavaScript to draw the data.</p></noscript>
 </header>
 <p id="sample" class="banner sample" hidden>{SAMPLE_DATA}</p>
-<p id="problem" class="banner problem" role="status" hidden></p>
+<div id="notices">
+<p id="problem" class="banner" role="status" hidden></p>
+<section id="warnings" class="banner" role="status" hidden></section>
+</div>
 <p id="scheduler" role="status" hidden></p>
 <main id="bands"></main>
 <footer id="footer"></footer>
@@ -64,13 +67,14 @@ function when(iso) {
 
 function since(iso, now) {
   const minutes = Math.floor((new Date(now) - new Date(iso)) / 60000);
-  if (!(minutes >= 0)) return when(iso);
+  return minutes >= 0 ? `${when(iso)} (${span(minutes)})` : when(iso);
+}
+
+function span(minutes) {
   const hours = Math.floor(minutes / 60);
   const days = Math.floor(hours / 24);
-  let length = `${minutes} min`;
-  if (hours) length = `${hours} h ${minutes % 60} min`;
-  if (days) length = `${days} d ${hours % 24} h`;
-  return `${when(iso)} (${length})`;
+  if (days) return `${days} d ${hours % 24} h`;
+  return hours ? `${hours} h ${minutes % 60} min` : `${minutes} min`;
 }
 
 /* A stamp is any object with state, read_at and reason. Anything but current or stale counts as unread. */
@@ -385,6 +389,32 @@ function jobList(sources) {
   return { ...source, reason: `job list: ${source.reason || "not measured"}` };
 }
 
+/* The server sends a warning as names and numbers; the words are here. A kind it does not know is still shown. */
+const WARNINGS = new Map([
+  ["scheduler-down", () => "pastore's scheduler is not running: no job starts, and jobs shown as running may have stopped."],
+  ["host-unreachable", (w) => `${w.host} does not answer: its figures below are old or missing.`],
+  ["source-stale", (w) => `Old figures: ${sourceName(w.name)} was not read again.`],
+  ["source-unread", (w) => `No figures: ${sourceName(w.name)} cannot be read.`],
+  ["group-stale", (w) => `Old figures: ${w.name} on ${w.host} was not read again.`],
+  ["group-unread", (w) => `No figures: ${w.name} on ${w.host} cannot be read.`],
+  ["job-over-ask", (w) => `Job ${w.name} on ${w.host} uses ${w.value} ${w.unit}, more than the ${w.limit} it asked for.`],
+  ["model-over-ask", (w) => `Model ${w.name} on ${w.host} uses ${w.value} ${w.unit}, more than the ${w.limit} expected of it.`],
+  ["job-waiting", (w) => `Job ${[w.name, w.model].filter(Boolean).join(", ")} has waited ${span(w.value)}, more than ${span(w.limit)}.`],
+]);
+
+function warningText(warning) {
+  const words = WARNINGS.get(warning.kind);
+  return words ? words(warning) : `${warning.kind} ${warning.name} ${warning.host}`;
+}
+
+function warningStrip(warnings) {
+  const items = warnings.map((warning) =>
+    el("li", "", ...(warning.new ? [el("strong", "", "New: ")] : []), warningText(warning)),
+  );
+  const count = warnings.length === 1 ? "1 warning" : `${warnings.length} warnings`;
+  return [el("h2", "", count), el("ul", "", ...items)];
+}
+
 /* Builds everything before it replaces anything, so a snapshot it cannot draw leaves the last drawing in place. */
 function draw(snapshot) {
   if (snapshot.v !== VERSION) throw new Error("the dashboard was updated: reload this page");
@@ -393,12 +423,16 @@ function draw(snapshot) {
     el("section", "band", el("h2", "", band.title), ...BANDS.get(band.id)(band, jobs, snapshot.at)),
   );
   const foot = footer(snapshot, jobs);
+  const warnings = snapshot.warnings || [];
+  const strip = warningStrip(warnings);
   document.getElementById("bands").replaceChildren(...bands);
   document.getElementById("footer").replaceChildren(foot);
+  document.getElementById("warnings").replaceChildren(...strip);
+  document.getElementById("warnings").hidden = !warnings.length;
   document.getElementById("sample").hidden = !snapshot.sample;
   showScheduler(snapshot.dispatcher);
   document.getElementById("asof").textContent =
-    `Data from ${when(snapshot.at)}, view only, refreshed every ${POLL_MS / 1000} seconds.`;
+    `Data from ${when(snapshot.at)}, ${warnings.length ? "" : "no warnings, "}view only, refreshed every ${POLL_MS / 1000} seconds.`;
 }
 
 function showScheduler(dispatcher) {
@@ -414,7 +448,6 @@ function showScheduler(dispatcher) {
       `pastore's scheduler is NOT running (last sign of life: ${beat}). ` +
       "Jobs shown as running below may have stopped.";
   }
-  line.className = dispatcher.up === false ? "banner problem" : "";
   line.hidden = false;
 }
 
@@ -493,11 +526,13 @@ p { margin: 0.25rem 0; }
 .band, footer { margin-top: 1.5rem; padding-top: 1rem; border-top: 2px solid var(--line); }
 .hosts {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(26rem, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(26rem, 100%), 1fr));
   gap: 0 1rem;
   align-items: start;
 }
 .card {
+  min-width: 0;
+  overflow-x: auto;
   height: 100%;
   padding: 0.75rem 1rem 1rem;
   background: var(--surface);
@@ -510,6 +545,10 @@ p { margin: 0.25rem 0; }
   gap: 0.75rem;
   align-items: center;
   margin: 0.375rem 0;
+}
+@media (max-width: 40rem) {
+  .meter { grid-template-columns: 1fr auto; gap: 0.125rem 0.75rem; }
+  .meter .bar { grid-column: 1 / -1; grid-row: 2; }
 }
 .bar { height: 0.625rem; background: var(--track); border-radius: 4px; overflow: hidden; }
 .fill { height: 100%; border-radius: 0 4px 4px 0; }
@@ -542,6 +581,8 @@ dd { margin: 0; overflow-wrap: anywhere; }
   border-radius: 6px;
   font-weight: 700;
 }
-.problem { position: sticky; top: 0; z-index: 1; }
+#notices { position: sticky; top: 0; z-index: 1; max-height: 30vh; overflow-y: auto; background: var(--page); }
+#warnings h2 { font-size: 1rem; margin: 0; }
+#warnings ul { margin: 0.25rem 0 0; padding-left: 1.25rem; font-weight: 400; overflow-wrap: anywhere; }
 .sample { text-align: center; font-size: 1.25rem; }
 """

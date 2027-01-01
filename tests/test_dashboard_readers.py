@@ -1,9 +1,10 @@
-"""Reader tests: dashboard.yaml, each source's reading over fakes and tmp_path trees, the last good reading, the 15 s limit per model server, and the database left untouched.
+"""Reader tests: dashboard.yaml, each source's reading over fakes and tmp_path trees, the coding sessions' line, the last good reading, the 15 s limit per model server, and the database left untouched.
 
-Depends on: pastore.dashboard.readers, pastore.dashboard.snapshot, pastore.policy, pastore.state; no real /proc, /sys, HTTP, nvidia-smi or state folder.
+Depends on: pastore.dashboard.readers and .settings, pastore.dashboard.snapshot, pastore.policy, pastore.state; no real /proc, /sys, HTTP, nvidia-smi or state folder.
 """
 
 import errno
+import json
 import re
 import subprocess
 import time
@@ -28,24 +29,25 @@ from pastore.dashboard.readers import (
     VRAM_QUERY,
     Collector,
     Seams,
-    SettingsError,
     live_collector,
-    load_settings,
 )
+from pastore.dashboard.settings import SettingsError, load_settings
 from pastore.dashboard.shapes import (
     GIB,
+    SESSIONS,
     CallQueue,
     GroupRule,
     GroupUsage,
     HostCaps,
     Inputs,
     Job,
+    Limits,
     Reading,
     Settings,
 )
 from pastore.dashboard.snapshot import build_snapshot
 from pastore.policy import PolicyError, load_policy
-from pastore.spec import WORKSTATION
+from pastore.spec import WORKSTATION, Level, SourceRule
 from pastore.state import JobRow, RunRow, State, default_paths, open_state
 
 NOW = datetime(2026, 1, 15, 12, 0, tzinfo=UTC)
@@ -130,6 +132,8 @@ class World:
             [], 0, "20070, 24576\n", ""
         )
         self.commands: list[tuple[list[str], float]] = []
+        self.sessions: set[str] = set()
+        self.session_rules: Sequence[SourceRule] = ()
 
     @staticmethod
     def stat(busy: int, idle: int) -> str:
@@ -154,6 +158,16 @@ class World:
         if isinstance(self.gpu, Exception):
             raise self.gpu
         return self.gpu
+
+    def coding_cgroups(self, rules: Sequence[SourceRule]) -> set[str]:
+        self.session_rules = rules
+        return self.sessions
+
+    def know_sessions(self) -> None:
+        """Give the policy the rule that says what a coding session is."""
+        text = self.policy.read_text()
+        rule = "  - {level: coding, ancestor: [claude]}\nconsumers:"
+        self.policy.write_text(text.replace("consumers:", rule))
 
     def read_text(self, path: Path) -> str:
         if path in self.files:
@@ -188,6 +202,7 @@ class World:
             run=self.run,
             read_text=self.read_text,
             glob_dirs=readers._glob_dirs,
+            coding_cgroups=self.coding_cgroups,
             cgroup_root=self.root,
         )
         return Collector(seams, Settings(**settings))
@@ -233,6 +248,7 @@ def test_every_setting_is_read(tmp_path: Path) -> None:
         "gateway_url: http://127.0.0.1:9999/\nnames: [Dash.example.ts.net]\ngroups:\n"
         "  - name: coding sessions\n"
         "    cgroups: ['system.slice/watched-*.service', 'user.slice/a\\x2db@1.service']\n"
+        "executor_ssh: second-host\nlimits: {waiting_minutes: 90, over_ask_percent: 0}\n"
     )
     assert load_settings(path) == Settings(
         gateway_url="http://127.0.0.1:9999",
@@ -243,7 +259,49 @@ def test_every_setting_is_read(tmp_path: Path) -> None:
                 ("system.slice/watched-*.service", "user.slice/a\\x2db@1.service"),
             ),
         ),
+        executor_ssh="second-host",
+        limits=Limits(waiting_minutes=90, over_ask_percent=0),
     )
+
+
+def test_without_an_alias_the_second_machine_is_not_read_and_each_limit_has_a_default(
+    tmp_path: Path,
+) -> None:
+    assert Settings().executor_ssh == "" and Settings().limits == Limits(360, 10)
+    path = tmp_path / "dashboard.yaml"
+    path.write_text("limits: {waiting_minutes: 5}\n")
+    assert load_settings(path) == Settings(limits=Limits(waiting_minutes=5))
+
+
+@pytest.mark.parametrize(
+    "alias",
+    [
+        "-v",
+        "-oProxyCommand=x",
+        "",
+        "a b",
+        "user@host",
+        "a/b",
+        "a;b",
+        "$(x)",
+        "host:22",
+        "a\nb",
+        "h" * 65,
+        5,
+    ],
+)
+def test_an_alias_that_is_not_a_plain_name_is_refused(tmp_path: Path, alias: object) -> None:
+    path = tmp_path / "dashboard.yaml"
+    path.write_text(f"executor_ssh: {json.dumps(alias)}\n")
+    with pytest.raises(SettingsError, match="executor_ssh must be an ssh alias"):
+        load_settings(path)
+
+
+def test_a_group_may_not_take_the_name_of_the_pages_own_sessions_line(tmp_path: Path) -> None:
+    path = tmp_path / "dashboard.yaml"
+    path.write_text(f"groups:\n  - {{name: {SESSIONS}, cgroups: [a.slice]}}\n")
+    with pytest.raises(SettingsError, match="the page's own line"):
+        load_settings(path)
 
 
 def test_an_invalid_file_names_every_problem_at_once(tmp_path: Path) -> None:
@@ -298,6 +356,12 @@ def test_a_cgroup_path_that_could_leave_the_root_or_walk_it_is_refused(
         "names: dash",
         "names: [&n a, *n]",
         "names: [",
+        "limits: 5",
+        "limits: {waiting_minutes: 0}",
+        "limits: {waiting_minutes: 1.5}",
+        "limits: {over_ask_percent: -1}",
+        "limits: {over_ask_percent: true}",
+        "limits: {waiting: 5}",
     ],
 )
 def test_a_malformed_file_is_refused(tmp_path: Path, text: str) -> None:
@@ -784,6 +848,67 @@ def test_a_group_with_memory_not_counted_somewhere_has_no_memory_sum(world: Worl
     assert group(collector.collect(NOW)) == GroupUsage(None, None, active=True)
 
 
+# the coding sessions' line
+
+
+def test_the_coding_sessions_are_one_more_group_found_by_the_policys_rules(world: World) -> None:
+    world.know_sessions()
+    world.sessions = {"user.slice/tab-1.scope", "user.slice/tab-2.scope", "user.slice/gone.scope"}
+    world.cgroup("user.slice/tab-1.scope", 5_000_000, 100)
+    world.cgroup("user.slice/tab-2.scope", 0, 20)
+    world.cgroup("user.slice/other.scope", 0, 4000)
+    world.cgroup("s/a", 0, 1)
+    collector = world.collector(groups=(GroupRule(SESSIONS, ("s/*",)),))
+    first = collector.collect(NOW)
+    assert [(g.name, g.host) for g in first.groups] == [(SESSIONS, WORKSTATION)] * 2
+    assert (group(first, 0), group(first, 1)) == (GroupUsage(None, 1), GroupUsage(None, 120))
+    assert [rule.level for rule in world.session_rules] == [Level.BATCH, Level.CODING]
+    world.cgroup("user.slice/tab-1.scope", 9_000_000, 100)
+    world.cgroup("s/a", 1_000_000, 1)
+    second = collector.collect(at(2))
+    assert (group(second, 0).cpus, group(second, 1).cpus) == (0.5, 2.0), "a namesake stays apart"
+
+
+def test_what_a_terminal_used_before_a_session_began_in_it_is_not_the_sessions(
+    world: World,
+) -> None:
+    world.know_sessions()
+    world.sessions = {"tab-1.scope"}
+    world.cgroup("tab-1.scope", 0, 1)
+    world.cgroup("tab-2.scope", 3_600_000_000, 1)
+    collector = world.collector()
+    collector.collect(NOW)
+    world.sessions = {"tab-1.scope", "tab-2.scope"}
+    world.cgroup("tab-1.scope", 2_000_000, 1)
+    assert group(collector.collect(at(2))) == GroupUsage(1.0, 2)
+    world.cgroup("tab-2.scope", 3_604_000_000, 1)
+    assert group(collector.collect(at(4))) == GroupUsage(2.0, 2)
+
+
+def test_no_session_running_is_not_active_and_no_rule_for_one_is_no_line(world: World) -> None:
+    assert world.collector().collect(NOW).groups == ()
+    world.know_sessions()
+    assert group(world.collector().collect(NOW)) == GroupUsage(None, None, active=False)
+
+
+def test_a_failing_search_for_sessions_keeps_the_last_good_line(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.know_sessions()
+    world.sessions = {"tab-1.scope"}
+    world.cgroup("tab-1.scope", 0, 7)
+
+    def broken(rules: Sequence[SourceRule]) -> set[str]:
+        raise PermissionError("/proc")
+
+    good = world.collector()
+    before = good.collect(NOW).groups
+    monkeypatch.setattr(world, "coding_cgroups", broken)
+    assert world.collector().collect(NOW).groups[0].usage == Reading(reason="permission denied")
+    good._seams = replace(good._seams, coding_cgroups=broken)
+    assert good.collect(at(40)).groups == before
+
+
 # the last good reading
 
 
@@ -866,6 +991,7 @@ def test_the_live_collector_binds_the_given_policy_home_and_the_real_seams(
     with pytest.raises(Exception, match="readonly"):
         state.insert_run(run_row("r2"))
     state.close()
+    assert bound.coding_cgroups is readers.coding_cgroups
     assert bound.http_json is readers.http_json and bound.cgroup_root == Path("/sys/fs/cgroup")
     assert bound.run(["/bin/echo", "$HOME"], 5).stdout == "$HOME\n"
     with pytest.raises(subprocess.TimeoutExpired):

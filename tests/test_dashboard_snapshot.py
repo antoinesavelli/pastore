@@ -284,3 +284,16 @@ def test_invariant_the_snapshot_inputs_hold_names_and_numbers_only() -> None:
         for f in dataclasses.fields(cls)
     }
     assert fields and not fields & forbidden
+
+
+def test_a_reading_dated_after_now_by_more_than_the_limit_is_stale_too() -> None:
+    """The clock was set back: such a figure is no more current than an old one; a moment's difference is."""
+    usage = Reading(HostUsage(1.0, 4, GIB, 2 * GIB), NOW + shapes.STALE_AFTER)
+    base = fixtures.load()[0]
+
+    def state(reading: Reading[HostUsage]) -> object:
+        given = replace(base, usage={**base.usage, WS: reading})
+        return host(build_snapshot(given, NOW), "cpu", WS)["machine"]["state"]
+
+    assert state(usage) == "current"
+    assert state(replace(usage, read_at=NOW + shapes.STALE_AFTER + timedelta(seconds=1))) == STALE
