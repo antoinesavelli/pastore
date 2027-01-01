@@ -39,11 +39,13 @@ from pastore.dashboard.shapes import (
     StateView,
 )
 from pastore.dashboard.usage import (
+    NO_CARDS,
     RATE_SPAN,
     TICK_FIELDS,
+    Cards,
     Ticks,
     busy_cpus,
-    card_memory,
+    cards_of,
     ticks_of,
 )
 from pastore.hosts import (
@@ -72,7 +74,7 @@ STAT = Path("/proc/stat")
 OWN_CGROUP = Path("/proc/self/cgroup")
 VRAM_QUERY = (
     "nvidia-smi",
-    "--query-gpu=memory.used,memory.total",
+    "--query-gpu=memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw",
     "--format=csv,noheader,nounits",
 )
 JOBS_SLICE = Path("heavy.slice/heavy-jobs.slice")  # systemd nests a-b.slice inside a.slice
@@ -383,15 +385,15 @@ class Collector:
         ticks = _cpu_ticks(self._seams.read_text(STAT), now)
         used, memory = _memory(self._seams.read_text(MEMINFO))
         last, self._ticks = self._ticks, ticks
-        return HostUsage(busy_cpus(last, ticks), ticks.cpus, used, memory, *self._vram())
+        return HostUsage(busy_cpus(last, ticks), ticks.cpus, used, memory, *self._cards())
 
-    def _vram(self) -> tuple[int | None, int | None]:
-        """The cards' used and total bytes from nvidia-smi, or two None when it fails."""
+    def _cards(self) -> Cards:
+        """The graphics cards' figures from nvidia-smi, all None when it fails."""
         try:
             done = self._seams.run(VRAM_QUERY, COMMAND_TIMEOUT_S)
         except (OSError, subprocess.SubprocessError):
-            return None, None
-        return card_memory(done.stdout.splitlines()) if done.returncode == 0 else (None, None)
+            return NO_CARDS
+        return cards_of(done.stdout.splitlines()) if done.returncode == 0 else NO_CARDS
 
     def _cgroup(self, path: Path) -> tuple[int, int | None] | None:
         """One cgroup's CPU microseconds and memory bytes (None: not counted there), or None when it is gone."""

@@ -17,6 +17,8 @@ PAGE = f"""<!DOCTYPE html>
 <body>
 <header>
 <h1>pastore</h1>
+<p id="state"></p>
+<p id="counts"></p>
 <div id="machines" role="group" aria-label="Machines to show"></div>
 <p id="asof">Loading the first data.</p>
 <noscript><p>This page needs JavaScript to draw the data.</p></noscript>
@@ -26,7 +28,6 @@ PAGE = f"""<!DOCTYPE html>
 <p id="problem" class="banner" role="status" hidden></p>
 <section id="warnings" class="banner" role="status" hidden></section>
 </div>
-<p id="clear" hidden>All clear</p>
 <section id="summary" aria-label="At a glance" hidden></section>
 <details>
 <summary>Details</summary>
@@ -60,6 +61,9 @@ const LEVELS = new Map([
 ]);
 let lastGood = null;
 let lastWarnings = "";
+const SLOT_MS = 10000;
+const SLOTS = 30;
+const LOADS = new Map();
 /* The machines whose bars this browser leaves out. A browser that refuses storage forgets them at a reload. */
 const HIDDEN = "pastore-hidden-machines";
 let hidden = new Set();
@@ -481,101 +485,271 @@ function tidyNotices() {
   const box = document.getElementById("notices");
   box.hidden = document.getElementById("problem").hidden && document.getElementById("warnings").hidden;
   const cue = box.querySelector(".cue");
-  document.getElementById("clear").hidden = !lastGood || !box.hidden;
   const more = !box.hidden && box.scrollHeight > box.clientHeight + 1;
   const words = more ? ": scroll this box to read them all" : "";
   if (cue && cue.textContent !== words) cue.textContent = words;
 }
 
-/* One resource of one machine: how full it is, and in the bar which part of that is pastore's work. */
-function gauge(name, ours, used, total, unit, stamp, words) {
+/* The first screen rounds to one decimal; Details keeps the figures as they came. */
+function tenth(value) {
+  return typeof value === "number" ? Math.round(10 * value) / 10 : value;
+}
+
+/* The load graphs: what this page itself saw in the last SLOTS x SLOT_MS, the highest reading of each slot. */
+function remember(name, percent, at) {
+  const slot = Math.floor(new Date(at) / SLOT_MS);
+  const seen = LOADS.get(name) || new Map();
+  LOADS.set(name, seen);
+  if (percent !== null) seen.set(slot, Math.max(percent, seen.get(slot) || 0));
+  for (const old of seen.keys()) if (old <= slot - SLOTS) seen.delete(old);
+  return Array.from({ length: SLOTS }, (_, index) => seen.get(slot - SLOTS + 1 + index));
+}
+
+/* An old reading is shown with its time, but not drawn as the load of this moment. */
+function load(name, percent, at, stamp, words, why) {
+  const columns = remember(name, stamp.state === "current" ? percent : null, at).map((value) => {
+    const column = el("i", "");
+    column.style.height = value === undefined ? "0" : `${Math.max(2, Math.min(100, value))}%`;
+    return column;
+  });
+  const graph = el("div", "graph", ...columns);
+  graph.ariaHidden = "true";
+  const small = [percent === null ? "" : words, note(percent, stamp, why)].filter(Boolean).join(", ");
+  return el(
+    "div",
+    "",
+    el("p", "label", "Load, last 5 minutes"),
+    el("p", "big", el("b", "", percent === null ? DASH : Math.round(percent)), percent === null ? "" : " %", el("span", "note", small)),
+    graph,
+  );
+}
+
+/* One resource with a size: amber from 85 percent full, red from 95. An unread one is a dashed line, never an empty bar. */
+function gauge(label, used, total, stamp, words) {
   const seen = total ? shown(used, stamp) : null;
-  const row = (figure, bar, small) =>
-    el("div", "gauge", el("span", "label", name), el("b", "", figure), bar, el("span", "note", small));
-  if (seen === null) return row(DASH, el("div", "bar unread"), note(null, stamp, words));
-  const width = (value) => `${Math.min(100, (100 * value) / total)}%`;
-  const part = Math.min(ours || 0, seen);
-  const bar = el("div", "bar");
-  for (const [kind, value] of [["real", part], ["rest", seen - part]]) {
-    if (value <= 0) continue;
-    const fill = el("div", `fill ${kind}`);
-    fill.style.width = width(value);
+  const percent = seen === null ? 0 : (100 * seen) / total;
+  const bar = el("div", seen === null ? "bar unread" : "bar");
+  if (seen > 0) {
+    const fill = el("div", `fill ${percent >= 95 ? "full" : percent >= 85 ? "high" : "machine"}`);
+    fill.style.width = `${Math.min(100, percent)}%`;
     bar.append(fill);
   }
-  const small = [`${seen} of ${total} ${unit}`, words, ours === null ? "pastore's part not read" : "", note(0, stamp)];
-  return row(`${Math.round((100 * seen) / total)}%`, bar, small.filter(Boolean).join(", "));
-}
-
-function gpuGauge(gpu) {
-  const { machine, real, capacity } = gpu;
-  const models = shown(real.vram_gib, real);
-  if (models !== null && shown(machine.vram_used_gib, machine) === null) {
-    return gauge("GPU", models, models, capacity.vram_gib, "GiB", real, "models only");
-  }
-  return gauge("GPU", models, machine.vram_used_gib, machine.vram_total_gib, "GiB", machine);
-}
-
-function panel(gpu, cpu, jobs) {
-  const { machine } = cpu;
-  const used = combine(jobs, ...cpu.running.map((run) => run.real));
+  const small = [words, note(seen, stamp)].filter(Boolean).join(", ");
   return el(
-    "section",
-    "panel",
-    el("h2", "", cpu.host),
-    gpuGauge(gpu),
-    gauge("CPU", shown(cpu.real.cpus, used), machine.cpus, machine.cpu_count, "CPUs", machine, machine.cpus_note),
-    gauge("Memory", shown(cpu.real.mem_gib, used), machine.mem_used_gib, machine.mem_total_gib, "GiB", machine),
+    "div",
+    "",
+    el("p", "label", label),
+    el("p", "big", el("b", "", seen === null ? DASH : tenth(seen)), seen === null ? "" : ` / ${tenth(total)} GiB`, el("span", "note", small)),
+    bar,
   );
+}
+
+function small(label, value, unit) {
+  return el("div", "", el("p", "label", label), el("p", "", el("b", "", value === null ? DASH : Math.round(value)), ` ${value === null ? "" : unit}`));
+}
+
+function minutes(from, to) {
+  return Math.max(0, Math.floor((new Date(to) - new Date(from)) / 60000));
+}
+
+function dot(job) {
+  return el("span", job.model ? "dot" : "dot cpu", "");
+}
+
+/* A running job, in the card of the machine it runs on. */
+function jobBox(run, now) {
+  const { ask, real } = run;
+  const use = run.model
+    ? [real.vram_gib, ask.estimate_gib, "GiB"]
+    : [real.cpus === undefined ? null : real.cpus, ask.cpus, "CPUs"];
+  const words = [`running ${span(minutes(run.started_at, now))}`];
+  if (typeof use[0] === "number") words.push(`uses ${tenth(use[0])} ${use[2]}`);
+  if (typeof use[1] === "number") words.push(`asked ${tenth(use[1])} ${use[2]}`);
+  return el(
+    "div",
+    run.model ? "job" : "job cpu",
+    el("p", "", el("strong", "", run.ref), el("span", "note", ` ${run.model}`)),
+    el("p", "note", words.join(" \u00b7 ")),
+  );
+}
+
+function callWords(calls) {
+  if (!known(calls)) return `model requests: ${note(null, calls)}`;
+  const queued = Object.entries(calls.queued || {}).filter(([, number]) => number > 0);
+  const total = queued.reduce((sum, [, number]) => sum + number, 0);
+  const who = queued.map(([level, number]) => `${LEVELS.get(level) || level} ${number}`).join(", ");
+  return `model requests: ${calls.in_flight} running, ${total} waiting${who ? ` (${who})` : ""}`;
+}
+
+function card(host, title, ...kids) {
+  const box = el("section", "panel", el("h3", "", host, el("span", "note", title)), ...kids);
+  box.dataset.host = host;
+  return box;
+}
+
+/* Where the whole card is not measured, its memory is the loaded models' against pastore's limit, and it says so. */
+function gpuPanel(host, now) {
+  const { machine, real, capacity } = host;
+  const whole = shown(machine.vram_used_gib, machine) !== null;
+  const memory = whole
+    ? gauge("Memory", machine.vram_used_gib, machine.vram_total_gib, machine)
+    : gauge("Memory", real.vram_gib, capacity.vram_gib, real, "loaded models only");
+  const percent = shown(machine.gpu_load === undefined ? null : machine.gpu_load, machine);
+  const models = known(real)
+    ? host.models.map((model) => el("span", "chip", model.name, el("span", "note", typeof model.real_gib === "number" ? ` ${tenth(model.real_gib)} GiB` : "")))
+    : [el("span", "note", note(null, real))];
+  return card(
+    host.host,
+    callWords(host.calls),
+    el("div", "pair", load(`gpu:${host.host}`, percent, now, machine, ""), memory),
+    el(
+      "div",
+      "trio",
+      small("Temperature", shown(machine.gpu_temp_c === undefined ? null : machine.gpu_temp_c, machine), "\u00b0C"),
+      small("Power", shown(machine.gpu_watts === undefined ? null : machine.gpu_watts, machine), "W"),
+      el("div", "", el("p", "label", "Models loaded"), el("p", "chips", ...(models.length ? models : ["none"]))),
+    ),
+    ...host.running.map((run) => jobBox(run, now)),
+  );
+}
+
+/* Who takes the machine: pastore's own CPU jobs, then the groups it measures, busiest first; one at zero is left to
+   Details. They can overlap, so no total is made. */
+function users(host, groups, jobs) {
+  const used = combine(jobs, ...host.running.map((run) => run.real));
+  const row = (name, cpus, memory, stamp, why) => [
+    name,
+    figure(tenth(cpus), "", stamp, why),
+    figure(tenth(memory), "", stamp),
+  ];
+  const rows = groups
+    .filter((group) => group.active !== false && !(tenth(group.cpus) === 0 && tenth(group.mem_gib) === 0))
+    .sort((a, b) => b.cpus - a.cpus || b.mem_gib - a.mem_gib)
+    .map((group) => row(group.name, group.cpus, group.mem_gib, group, group.cpus_note));
+  if (host.running.length) {
+    rows.unshift(row(el("strong", "", "pastore's jobs"), host.real.cpus, host.real.mem_gib, used));
+  }
+  if (!rows.length) return [];
+  const list = table(["Using it", "CPUs", "GiB"], rows);
+  list.className = "compact";
+  return [list];
+}
+
+function cpuPanel(host, groups, jobs, now) {
+  const { machine } = host;
+  const cpus = machine.cpu_count ? shown(machine.cpus, machine) : null;
+  const percent = cpus === null ? null : (100 * cpus) / machine.cpu_count;
+  return card(
+    host.host,
+    "",
+    el(
+      "div",
+      "pair",
+      load(`cpu:${host.host}`, percent, now, machine, `${tenth(cpus)} of ${machine.cpu_count} CPUs`, machine.cpus_note),
+      gauge("Memory", machine.mem_used_gib, machine.mem_total_gib, machine),
+    ),
+    ...host.running.map((run) => jobBox(run, now)),
+    ...users(host, groups, jobs),
+  );
+}
+
+const DAY_MS = 24 * 3600 * 1000;
+const BROKEN = new Set(["failed", "timeout", "crashed", "reader-failed"]);
+
+/* What ran where in the last day. Only the newest ended runs are in the data, so an older one can be missing. */
+function timeline(hosts, runs, now) {
+  const end = new Date(now).getTime();
+  const place = (time) => (100 * (time - end + DAY_MS)) / DAY_MS;
+  const block = (run) => {
+    const from = Math.max(0, place(new Date(run.started_at).getTime()));
+    const to = run.ended_at ? place(new Date(run.ended_at).getTime()) : 100;
+    const kind = BROKEN.has(run.status) ? " broken" : run.model ? "" : " cpu";
+    const node = el("span", `block${kind}${run.ended_at ? "" : " live"}`, to - from > 7 ? run.ref : "");
+    node.style.left = `${from}%`;
+    node.style.width = `${Math.max(0, to - from)}%`;
+    const ended = run.ended_at ? `to ${when(run.ended_at)}` : "until now";
+    node.title = `${run.ref} ${run.model}, ${when(run.started_at)} ${ended}, ${run.status}`;
+    return node;
+  };
+  const marks = [];
+  const mark = new Date(end - DAY_MS);
+  mark.setMinutes(0, 0, 0);
+  for (let hour = 0; hour < 25; hour += 1) {
+    mark.setHours(mark.getHours() + 1);
+    const at = place(mark.getTime());
+    if (mark.getHours() % 4 || at < 2 || at > 96) continue;
+    const node = el("span", "mark", mark.toLocaleTimeString([], { hour: "numeric" }));
+    node.style.left = `${at}%`;
+    marks.push(node);
+  }
+  const lanes = hosts.flatMap((host) =>
+    [["GPU", true], ["CPU", false]].map(([kind, model]) => {
+      const mine = runs.filter((run) => run.host === host && Boolean(run.model) === model);
+      const recent = mine.filter((run) => !run.ended_at || place(new Date(run.ended_at).getTime()) > 0);
+      return el("div", "lane", el("span", "label", `${host} ${kind}`), el("div", "track", ...recent.map(block)));
+    }),
+  );
+  return el("div", "panel", el("div", "lane", el("span", ""), el("div", "marks", ...marks)), ...lanes);
 }
 
 /* What a job asks for, in a few characters. A waiting model job asks per machine: the first known one is shown. */
 function askWords(ask) {
-  if ("cpus" in ask) return ask.cpus === null ? "" : `${ask.cpus} CPU, ${ask.mem_gib} GiB`;
-  const sizes = "vram_gib" in ask ? [ask.vram_gib] : Object.values(ask).map((there) => there.vram_gib);
-  const size = sizes.find((one) => typeof one === "number");
-  return size === undefined ? "" : `${size} GiB GPU`;
+  if ("cpus" in ask) return ask.cpus === null ? DASH : `${ask.cpus} CPU, ${ask.mem_gib} GiB`;
+  const size = Object.values(ask).map((there) => there.vram_gib).find((one) => typeof one === "number");
+  return size === undefined ? DASH : `${size} GiB GPU`;
 }
 
-function tally(count, words, items) {
-  const rows = items.slice(0, 4).map(([name, ...facts]) =>
-    el("li", "", el("strong", "", name), el("span", "note", facts.filter(Boolean).join(" \u00b7 "))),
-  );
-  if (items.length > 4) rows.push(el("li", "note", `and ${items.length - 4} more`));
-  return el("section", "tally", el("h2", "", el("b", "", count), ` ${words}`), el("ul", "", ...rows));
+function jobTable(title, jobs, headings, rows) {
+  const body = known(jobs) ? table(headings, rows) : el("p", "doubtful", `not known (${note(null, jobs)})`);
+  return [el("h2", "", title), el("div", "panel", body)];
 }
 
-/* The first screen: how full each machine is, and the jobs. A count that was not read is a dash, never a zero. */
+/* The first screen: each machine's card, then its processor and memory, then what ran and what waits. */
 function glance(snapshot, jobs) {
   const find = (id) => snapshot.bands.find((band) => band.id === id);
-  const [gpu, cpu] = [find("gpu"), find("cpu")];
+  const [gpu, cpu, outside] = [find("gpu"), find("cpu"), find("outside")];
   const all = (pick) => [gpu, cpu].flatMap(pick);
-  const count = (list) => (known(jobs) ? list.length : DASH);
-  const age = (iso) => span(Math.max(0, Math.floor((new Date(snapshot.at) - new Date(iso)) / 60000)));
+  const now = snapshot.at;
   const running = all((band) => band.hosts.flatMap((host) => host.running));
   const waiting = all((band) => band.waiting).sort((a, b) => new Date(a.ready_since) - new Date(b.ready_since));
   const stuck = all((band) => band.other).filter((job) => job.status === "blocked" || job.status === "failed");
-  const calls = gpu.hosts.flatMap(({ calls }) => (calls && known(calls) ? Object.entries(calls.queued || {}) : []));
-  const queued = calls.filter(([, number]) => number > 0);
-  const tallies = [
-    tally(count(running), "running", running.map((run) => [run.ref, run.model, askWords(run.ask), run.host])),
-    tally(count(waiting), "waiting", waiting.map((job) => [job.ref, job.model, askWords(job.ask), age(job.ready_since)])),
+  const name = (job) => el("span", "", dot(job), el("strong", "", job.ref));
+  const kind = (job) => job.model || "CPU job";
+  const groups = (host) => (outside.hosts.find((one) => one.host === host) || { groups: [] }).groups;
+  const parts = [
+    el("h2", "", "GPU"),
+    el("div", "cards", ...gpu.hosts.map((host) => gpuPanel(host, now))),
+    el("h2", "", "CPU and memory"),
+    el("div", "cards", ...cpu.hosts.map((host) => cpuPanel(host, groups(host.host), jobs, now))),
   ];
-  if (stuck.length) tallies.push(tally(stuck.length, "stuck", stuck.map((job) => [job.ref, job.model, job.status])));
-  if (queued.length) {
-    const total = queued.reduce((sum, [, number]) => sum + number, 0);
-    tallies.push(tally(total, "model calls waiting", queued.map(([level, number]) => [LEVELS.get(level) || level, `${number}`])));
+  if (waiting.length || !known(jobs)) {
+    const rows = waiting.map((job, index) => [
+      `${index + 1}`,
+      name(job),
+      kind(job),
+      askWords(job.ask),
+      span(minutes(job.ready_since, now)),
+    ]);
+    const title = known(jobs) ? `Queue (${waiting.length} waiting, longest first)` : "Queue";
+    parts.push(...jobTable(title, jobs, ["No.", "Job", "Runs", "Asks for", "Waiting"], rows));
   }
-  const panels = cpu.hosts.map((host) => {
-    const box = panel(gpu.hosts.find((one) => one.host === host.host), host, jobs);
-    box.dataset.host = host.host;
-    return box;
-  });
-  const swatch = (kind, words) => el("span", "", el("span", `swatch fill ${kind}`), words);
-  return [
-    el("div", "hosts", ...panels),
-    el("p", "legend", swatch("real", "pastore's work"), swatch("rest", "everything else")),
-    el("div", "tallies", ...tallies),
-  ];
+  if (stuck.length && known(jobs)) {
+    const rows = stuck.map((job) => [name(job), kind(job), el("span", "pill bad", job.status)]);
+    parts.push(...jobTable(`Stuck (${stuck.length})`, jobs, ["Job", "Runs", "State"], rows));
+  }
+  if (known(jobs)) {
+    const runs = [...running, ...snapshot.recent];
+    parts.push(el("h2", "", "Timeline, last 24 hours"), timeline(snapshot.hosts, runs, now));
+  }
+  const counts = [[running, "running"], [waiting, "waiting"], [stuck, "stuck"]]
+    .filter(([list, words]) => list.length || words !== "stuck")
+    .map(([list, words]) => `${list.length} ${words}`);
+  return [parts, known(jobs) ? counts.join(" \u00b7 ") : "jobs not known"];
+}
+
+function statePill(dispatcher) {
+  if (dispatcher.up === null) return el("span", "pill", "scheduler not known");
+  return dispatcher.up ? el("span", "pill good", "scheduler on") : el("span", "pill bad", "scheduler stopped");
 }
 
 function hidePanels() {
@@ -613,7 +787,7 @@ function draw(snapshot) {
   const foot = footer(snapshot, jobs);
   const warnings = snapshot.warnings || [];
   const strip = warningStrip(warnings);
-  const first = glance(snapshot, jobs);
+  const [first, counts] = glance(snapshot, jobs);
   document.getElementById("bands").replaceChildren(...bands);
   document.getElementById("footer").replaceChildren(foot);
   const said = JSON.stringify(warnings);
@@ -624,13 +798,14 @@ function draw(snapshot) {
   }
   tidyNotices();
   document.getElementById("summary").replaceChildren(...first);
-  machineToggles([...document.querySelectorAll(".panel")].map((one) => one.dataset.host));
+  document.getElementById("state").replaceChildren(statePill(snapshot.dispatcher));
+  document.getElementById("counts").textContent = counts;
+  machineToggles(snapshot.hosts);
   hidePanels();
   document.getElementById("summary").hidden = false;
   document.getElementById("sample").hidden = !snapshot.sample;
   showScheduler(snapshot.dispatcher);
-  document.getElementById("asof").textContent =
-    `Updated ${when(snapshot.at, true)}`;
+  document.getElementById("asof").textContent = `Updated ${when(snapshot.at, true)}`;
 }
 
 function showScheduler(dispatcher) {
@@ -720,7 +895,8 @@ STYLE = """@font-face {
   --accent: #c8a96e;
   --red: #a8321f;
   --machine: #72726d;
-  --rest: #b4b4ab;
+  --card: #ffffff;
+  --amber: #b9770e;
   --serif: "DM Serif Display", Georgia, serif;
 }
 @media (prefers-color-scheme: dark) {
@@ -733,7 +909,8 @@ STYLE = """@font-face {
     --forest: #8fb89d;
     --red: #ff8a78;
     --machine: #969992;
-    --rest: #5b5f57;
+    --card: #1f221f;
+    --amber: #e0a63c;
   }
 }
 * { box-sizing: border-box; }
@@ -747,7 +924,7 @@ body {
 }
 b, strong, h1, h3, th { font-weight: 600; }
 p { margin: 0.25rem 0; }
-h4, th, dt, td::before {
+h2, h4, th, dt, td::before {
   font-size: 0.71875rem;
   font-weight: 600;
   letter-spacing: 0.11em;
@@ -762,47 +939,76 @@ header {
   padding: 1.125rem 0;
   border-bottom: 1px solid var(--line);
 }
-h1 { font-size: 1.25rem; margin: 0; }
-.sample, #clear { font-family: var(--serif); font-style: italic; font-weight: 400; color: var(--forest); }
-#asof { margin: 0 0 0 auto; font-size: 0.8125rem; color: var(--muted); }
-#machines { display: flex; flex-wrap: wrap; gap: 0.25rem 1rem; margin-left: 1rem; }
+h1 { font: 400 1.625rem/1.2 var(--serif); margin: 0; }
+.sample { font-family: var(--serif); font-style: italic; font-weight: 400; color: var(--forest); }
+#asof { margin: 0; font-size: 0.8125rem; color: var(--muted); }
+#state, #counts { margin: 0; }
+#machines { display: flex; flex-wrap: wrap; gap: 0.25rem 1rem; margin-left: auto; }
 #machines label { cursor: pointer; }
 #machines input { margin: 0 0.375rem 0 0; accent-color: var(--forest); }
-#clear { margin: 1rem 0 0; font-size: 2rem; line-height: 1.2; }
-#summary > .hosts { margin-top: 1rem; }
-.gauge {
+.pill { padding: 0.125rem 0.625rem; border: 1px solid var(--muted); border-radius: 1rem; font-size: 0.8125rem; color: var(--muted); }
+.pill.good { border-color: var(--forest); color: var(--forest); }
+.pill.bad { border-color: var(--red); color: var(--red); }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(24rem, 100%), 1fr)); gap: 0.75rem; }
+.panel {
   display: grid;
-  grid-template-columns: 5.5rem minmax(0, 1fr) 5.5rem;
-  gap: 0 1rem;
-  align-items: center;
-  margin: 0.75rem 0;
+  gap: 0.75rem;
+  align-content: start;
+  min-width: 0;
+  padding: 0.875rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  background: var(--card);
 }
-.gauge .label { font-size: 1.125rem; font-weight: 600; }
-.gauge b { grid-column: 3; text-align: right; font: 400 2.25rem/1 var(--serif); font-variant-numeric: tabular-nums; }
-.gauge .bar { grid-column: 2; grid-row: 1; display: flex; gap: 2px; height: 1.5rem; }
-.gauge .bar.unread { height: 0; }
-.gauge .note { grid-column: 2 / -1; }
-.legend { display: flex; gap: 0.25rem 1.75rem; margin: 0.25rem 0 0; font-size: 0.8125rem; color: var(--muted); }
-.tallies {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(13rem, 100%), 1fr));
-  gap: 1rem 2.75rem;
-  margin-top: 1.25rem;
-  padding-top: 1rem;
-  border-top: 2px solid var(--text);
+.panel p { margin: 0; }
+.panel h3 { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 1rem; margin: 0; padding: 0; border: 0; font-size: 1rem; }
+.panel h3 .note { font-weight: 400; }
+.panel th:first-child, .panel td:first-child { min-width: 3.5rem; }
+.panel table tr:last-child td { border-bottom: 0; }
+.pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(11rem, 100%), 1fr)); gap: 0.75rem 1.5rem; }
+.panel td, .panel th { padding-top: 0.1875rem; padding-bottom: 0.1875rem; }
+.label { font-size: 0.8125rem; color: var(--muted); }
+.big { color: var(--muted); }
+.big b { font-size: 1.5rem; line-height: 1.3; color: var(--text); font-variant-numeric: tabular-nums; }
+.big .note { margin-left: 0.75rem; }
+.graph { display: flex; align-items: flex-end; gap: 1px; height: 2.5rem; border-bottom: 1px solid var(--line); }
+.graph i { flex: 1; background: var(--forest); opacity: 0.55; }
+.trio { display: grid; grid-template-columns: 1fr 1fr 2fr; gap: 0.5rem 1rem; }
+.chips { display: flex; flex-wrap: wrap; gap: 0.25rem; }
+.chip { padding: 0 0.5rem; border: 1px solid var(--line); border-radius: 0.375rem; background: var(--bg); font-size: 0.8125rem; overflow-wrap: anywhere; }
+.job { padding: 0.375rem 0.75rem; border: 1px solid var(--line); border-left: 4px solid var(--forest); border-radius: 0.375rem; overflow-wrap: anywhere; }
+.job.cpu { border-left-color: var(--accent); }
+.dot { display: inline-block; width: 0.5rem; height: 0.5rem; margin-right: 0.5rem; border-radius: 50%; background: var(--forest); }
+.dot.cpu { background: var(--accent); }
+.lane { display: grid; grid-template-columns: 8rem minmax(0, 1fr); gap: 0 0.75rem; align-items: center; }
+.track { position: relative; height: 1.5rem; border-radius: 0.25rem; background: var(--bg); overflow: hidden; }
+.block {
+  position: absolute;
+  top: 0;
+  height: 100%;
+  min-width: 4px;
+  padding: 0 0.375rem;
+  border-radius: 0.1875rem;
+  background: var(--forest);
+  color: var(--card);
+  font-size: 0.75rem;
+  line-height: 1.5rem;
+  white-space: nowrap;
+  overflow: hidden;
 }
-.tally h2 { margin: 0 0 0.25rem; font-size: 1.375rem; }
-.tally b { font-weight: 400; font-size: 2.25rem; font-variant-numeric: tabular-nums; }
-.tally ul { list-style: none; margin: 0; padding: 0; }
-.tally li { margin: 0.375rem 0; overflow-wrap: anywhere; }
-.tally li .note { display: block; }
+.block:empty { padding: 0; }
+.block.cpu { background: var(--accent); color: #1c1c1c; }
+.block.broken { background: var(--red); }
+.block.live { border-right: 3px solid var(--text); }
+.marks { position: relative; height: 1rem; font-size: 0.75rem; color: var(--muted); }
+.mark { position: absolute; transform: translateX(-50%); white-space: nowrap; }
 details { margin-top: 1.5rem; border-top: 1px solid var(--line); }
 summary { padding: 0.75rem 0; color: var(--muted); font-weight: 600; cursor: pointer; }
 #scheduler, #key { margin: 0.625rem 0 0; font-size: 0.8125rem; color: var(--muted); }
 #key { display: flex; flex-wrap: wrap; gap: 0.25rem 1.75rem; }
 .swatch { display: inline-block; width: 1.5rem; height: 0.625rem; margin-right: 0.5rem; }
 .band, footer { margin-top: 2.25rem; padding-top: 0.75rem; border-top: 2px solid var(--text); }
-h2 { font: 400 1.625rem/1.2 var(--serif); margin: 0 0 0.75rem; }
+h2 { margin: 1.25rem 0 0.5rem; }
 h3 { font-size: 1.125rem; margin: 0 0 0.5rem; padding-bottom: 0.375rem; border-bottom: 1px solid var(--line); }
 h4 { margin: 1.25rem 0 0.125rem; }
 .hosts {
@@ -823,8 +1029,8 @@ h4 { margin: 1.25rem 0 0.125rem; }
 @media (max-width: 40rem) {
   body { padding: 0 1.125rem 2.5rem; }
   header { padding: 0.875rem 0; }
-  .gauge { grid-template-columns: 4.5rem minmax(0, 1fr) 4.5rem; gap: 0 0.5rem; margin: 0.5rem 0; }
-  #asof { margin-left: 0; }
+  #machines { margin-left: 0; }
+  .lane { grid-template-columns: 1fr; }
   .meter { grid-template-columns: 1fr auto; gap: 0.125rem 0.75rem; }
   .meter .bar { grid-column: 1 / -1; grid-row: 2; }
   .meter .more { grid-column: 1 / -1; grid-row: 3; }
@@ -834,7 +1040,8 @@ h4 { margin: 1.25rem 0 0.125rem; }
 .fill { --ink: var(--forest); height: 100%; border-radius: 0 2px 2px 0; background: var(--ink); }
 .swatch.fill { height: 0.75rem; vertical-align: -0.0625rem; }
 .fill.machine { --ink: var(--machine); }
-.fill.rest { --ink: var(--rest); }
+.fill.high { --ink: var(--amber); }
+.fill.full { --ink: var(--red); }
 .fill.over { --ink: var(--red); }
 .fill.ask {
   background: repeating-linear-gradient(135deg, var(--ink) 0 2px, transparent 2px 6px);
@@ -869,14 +1076,14 @@ dd { margin: 0; overflow-wrap: anywhere; }
 #notices { position: sticky; top: 0; z-index: 1; max-height: 30vh; overflow-y: auto; background: var(--bg); }
 #notices:focus-visible { outline: 2px solid var(--forest); outline-offset: -2px; }
 #warnings { box-shadow: 0 1px 0 var(--line); }
-#warnings h2 { margin: 0; color: var(--red); }
+#warnings h2 { margin: 0; font-size: 0.9375rem; letter-spacing: 0; text-transform: none; color: var(--red); }
 #warnings ul { list-style: none; margin: 0.125rem 0 0; padding: 0; font-weight: 400; overflow-wrap: anywhere; }
 #warnings li { margin: 0.125rem 0; }
 .sample { font-size: 1.25rem; }
 @media (max-width: 40rem) {
-  thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-  tr { display: block; padding: 0.375rem 0; border-bottom: 1px solid var(--line); }
-  td { display: grid; grid-template-columns: 9.5rem minmax(0, 1fr); gap: 0 0.75rem; align-items: baseline; padding: 0.0625rem 0; border: 0; }
-  td::before { content: attr(data-label); }
+  table:not(.compact) thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  table:not(.compact) tr { display: block; padding: 0.375rem 0; border-bottom: 1px solid var(--line); }
+  table:not(.compact) td { display: grid; grid-template-columns: 9.5rem minmax(0, 1fr); gap: 0 0.75rem; align-items: baseline; padding: 0.0625rem 0; border: 0; }
+  table:not(.compact) td::before { content: attr(data-label); }
 }
 """

@@ -128,7 +128,7 @@ class World:
             self.answers[url + "/api/show"] = SHAPE
         self.asked: list[tuple[str, object, float]] = []
         self.gpu: subprocess.CompletedProcess[str] | Exception = subprocess.CompletedProcess(
-            [], 0, "20070, 24576\n", ""
+            [], 0, "20070, 24576, 88, 71, 402.50\n", ""
         )
         self.commands: list[tuple[list[str], float]] = []
         self.sessions: set[str] = set()
@@ -692,6 +692,7 @@ def test_this_machines_use_needs_a_second_reading_for_its_cpus(world: World) -> 
     assert first.cpus is None and first.cpu_count == 4
     assert (first.mem_used_bytes, first.mem_total_bytes) == (600 * 1024, 1000 * 1024)
     assert (first.vram_used_bytes, first.vram_total_bytes) == (20070 * MIB, 24576 * MIB)
+    assert (first.gpu_load, first.gpu_temp_c, first.gpu_watts) == (88.0, 71.0, 402.5)
     world.files[STAT] = world.stat(busy=300, idle=100)
     assert value(collector.collect(at(3)).usage[WORKSTATION]).cpus == 3.0
     world.files[STAT] = world.stat(busy=400, idle=400)
@@ -706,9 +707,9 @@ def test_this_machines_use_needs_a_second_reading_for_its_cpus(world: World) -> 
 @pytest.mark.parametrize(
     "gpu",
     [
-        subprocess.CompletedProcess([], 9, "1, 2\n", "driver mismatch"),
+        subprocess.CompletedProcess([], 9, "1, 2, 3, 4, 5\n", "driver mismatch"),
         subprocess.CompletedProcess([], 0, "", ""),
-        subprocess.CompletedProcess([], 0, "[N/A], 24576\n", ""),
+        subprocess.CompletedProcess([], 0, "[N/A], 24576, 1, 2, 3\n", ""),
         subprocess.CompletedProcess([], 0, "5\n", ""),
         subprocess.TimeoutExpired("nvidia-smi", 5),
         FileNotFoundError(),
@@ -721,6 +722,15 @@ def test_a_failing_nvidia_smi_leaves_only_the_graphics_memory_unknown(
     use = value(world.collector().collect(NOW).usage[WORKSTATION])
     assert (use.vram_used_bytes, use.vram_total_bytes) == (None, None)
     assert use.mem_total_bytes == 1000 * 1024
+
+
+def test_two_cards_are_taken_together_and_a_missing_figure_hides_only_itself(world: World) -> None:
+    world.gpu = subprocess.CompletedProcess(
+        [], 0, "1, 10, 20, 60, [N/A]\n2, 20, 90, 50, 30.5\n", ""
+    )
+    use = value(world.collector().collect(NOW).usage[WORKSTATION])
+    assert (use.vram_used_bytes, use.vram_total_bytes) == (3 * MIB, 30 * MIB)
+    assert (use.gpu_load, use.gpu_temp_c, use.gpu_watts) == (90.0, 60.0, None)
 
 
 @pytest.mark.parametrize("path", [MEMINFO, STAT])

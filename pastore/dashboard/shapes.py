@@ -114,6 +114,9 @@ class HostUsage:
     mem_total_bytes: int
     vram_used_bytes: int | None = None
     vram_total_bytes: int | None = None
+    gpu_load: float | None = None  # percent
+    gpu_temp_c: float | None = None
+    gpu_watts: float | None = None
 
 
 @dataclass(frozen=True)

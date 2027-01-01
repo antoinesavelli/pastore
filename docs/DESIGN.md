@@ -337,13 +337,13 @@ One row per module under `pastore/`; the unit texts and measurement scripts are 
 | `dashboard/snapshot.py` | The pure function from the inputs to the version-1 snapshot (R39 to R41) |
 | `dashboard/readers.py` | The live inputs: `state.db` read-only, the gateway's status page, each host's models, `/proc`, cgroup files, `nvidia-smi` (R38, R41, R42) |
 | `dashboard/settings.py` | The private `dashboard.yaml`, parsed and checked: every problem named at once (R38, R47) |
-| `dashboard/usage.py` | The arithmetic of real use: CPUs busy between two readings, graphics memory from `nvidia-smi`'s lines (R41) |
+| `dashboard/usage.py` | The arithmetic of real use: CPUs busy between two readings, the cards' memory, load, temperature and power from `nvidia-smi`'s lines (R41) |
 | `dashboard/sessions.py` | The cgroups that hold a coding session, by the gateway's own attribution (R46) |
 | `dashboard/rules.py` | The pure function from a snapshot to its warnings, and a warning's log line (R47) |
 | `dashboard/server.py`, `dashboard/page.py`, `dashboard/__main__.py` | The aiohttp app and its limits, the page, `python -m pastore.dashboard` and its sample-data preview (R43, R44) |
 | `gateway/server.py`, `gateway/__main__.py` | The aiohttp proxy, the `Host` check, the body room, route refusal, the idle and client stall limits, `/pastore/status`, policy copy, `python -m pastore.gateway` (R20, R23, R24, R32) |
 
-## 8. The dashboard (D-076 to D-082)
+## 8. The dashboard (D-076 to D-083)
 
 Status: **the read-only page is built, with the coding sessions' line and the warnings; it is not part of a default
 install.** R38 to R47 come from the owner's answers (2026-12-31). Checks 18 to 28 and kill lines
@@ -353,7 +353,8 @@ call). Each of those needs its own decision row.
 
 The page is laid out by function: a band for GPU model work, a band for CPU and memory jobs, a band for work on the
 machine that pastore does not manage. In each band the hosts sit side by side. The bands are
-folded under "Details"; the first screen holds the warnings, one bar per machine and resource, and the jobs (D-081).
+folded under "Details". The first screen (D-081, D-083) holds the scheduler's state and the counts, the warnings, a card
+per machine for the GPU and one for CPU and memory, the queue, the stuck jobs and a timeline of the last 24 hours.
 
 The page does not repeat the owner's separate project status board (D-082). This page: what the machines use, and
 pastore's own queue of jobs and model requests. The board: the projects (stage, backups, tests, scheduled and always-on
