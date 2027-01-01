@@ -482,6 +482,14 @@ def test_the_first_screen_is_the_glance_and_the_rest_is_folded_away() -> None:
     assert 'getElementById("clear").hidden = !lastGood || !box.hidden;' in page.SCRIPT
 
 
+def test_a_hidden_machine_loses_its_bars_only() -> None:
+    """D-081: hiding a machine must never hide one of its jobs or a warning about it."""
+    assert 'id="machines"' in page.PAGE.partition("<details>\n")[0]
+    hide = page.SCRIPT.partition("function hidePanels() {")[2].partition("\n}")[0]
+    assert re.findall(r'querySelectorAll\("([^"]*)"\)', hide) == [".panel"]
+    assert page.SCRIPT.count("hidden.has(") == 2
+
+
 def test_the_warnings_box_is_off_the_page_while_it_is_empty() -> None:
     """An empty box that takes the keyboard's focus is a stop with nothing in it; both of its writers tidy it."""
     assert '<div id="notices" role="region"' in page.PAGE

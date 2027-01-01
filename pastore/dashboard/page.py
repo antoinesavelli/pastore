@@ -17,6 +17,7 @@ PAGE = f"""<!DOCTYPE html>
 <body>
 <header>
 <h1>pastore</h1>
+<div id="machines" role="group" aria-label="Machines to show"></div>
 <p id="asof">Loading the first data.</p>
 <noscript><p>This page needs JavaScript to draw the data.</p></noscript>
 </header>
@@ -59,6 +60,12 @@ const LEVELS = new Map([
 ]);
 let lastGood = null;
 let lastWarnings = "";
+/* The machines whose bars this browser leaves out. A browser that refuses storage forgets them at a reload. */
+const HIDDEN = "pastore-hidden-machines";
+let hidden = new Set();
+try {
+  hidden = new Set(JSON.parse(localStorage.getItem(HIDDEN)));
+} catch {}
 
 function el(tag, cls, ...kids) {
   const node = document.createElement(tag);
@@ -558,13 +565,42 @@ function glance(snapshot, jobs) {
     const total = queued.reduce((sum, [, number]) => sum + number, 0);
     tallies.push(tally(total, "model calls waiting", queued.map(([level, number]) => [LEVELS.get(level) || level, `${number}`])));
   }
-  const panels = cpu.hosts.map((host) => panel(gpu.hosts.find((one) => one.host === host.host), host, jobs));
+  const panels = cpu.hosts.map((host) => {
+    const box = panel(gpu.hosts.find((one) => one.host === host.host), host, jobs);
+    box.dataset.host = host.host;
+    return box;
+  });
   const swatch = (kind, words) => el("span", "", el("span", `swatch fill ${kind}`), words);
   return [
     el("div", "hosts", ...panels),
     el("p", "legend", swatch("real", "pastore's work"), swatch("rest", "everything else")),
     el("div", "tallies", ...tallies),
   ];
+}
+
+function hidePanels() {
+  for (const one of document.querySelectorAll(".panel")) one.hidden = hidden.has(one.dataset.host);
+}
+
+/* One tick box per machine, kept between refreshes so that the keyboard's place is not lost. */
+function machineToggles(names) {
+  const box = document.getElementById("machines");
+  if (box.textContent === names.join("")) return;
+  const toggle = (name) => {
+    const tick = el("input", "");
+    tick.type = "checkbox";
+    tick.checked = !hidden.has(name);
+    tick.addEventListener("change", () => {
+      if (tick.checked) hidden.delete(name);
+      else hidden.add(name);
+      try {
+        localStorage.setItem(HIDDEN, JSON.stringify([...hidden]));
+      } catch {}
+      hidePanels();
+    });
+    return el("label", "", tick, name);
+  };
+  box.replaceChildren(...names.map(toggle));
 }
 
 /* Builds everything before it replaces anything, so a snapshot it cannot draw leaves the last drawing in place. */
@@ -588,6 +624,8 @@ function draw(snapshot) {
   }
   tidyNotices();
   document.getElementById("summary").replaceChildren(...first);
+  machineToggles([...document.querySelectorAll(".panel")].map((one) => one.dataset.host));
+  hidePanels();
   document.getElementById("summary").hidden = false;
   document.getElementById("sample").hidden = !snapshot.sample;
   showScheduler(snapshot.dispatcher);
@@ -727,6 +765,9 @@ header {
 h1 { font-size: 1.25rem; margin: 0; }
 .sample, #clear { font-family: var(--serif); font-style: italic; font-weight: 400; color: var(--forest); }
 #asof { margin: 0 0 0 auto; font-size: 0.8125rem; color: var(--muted); }
+#machines { display: flex; flex-wrap: wrap; gap: 0.25rem 1rem; margin-left: 1rem; }
+#machines label { cursor: pointer; }
+#machines input { margin: 0 0.375rem 0 0; accent-color: var(--forest); }
 #clear { margin: 1rem 0 0; font-size: 2rem; line-height: 1.2; }
 #summary > .hosts { margin-top: 1rem; }
 .gauge {
