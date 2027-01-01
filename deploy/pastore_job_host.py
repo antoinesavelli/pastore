@@ -8,6 +8,7 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -33,12 +34,11 @@ REFUSED, NOT_WHOLE, NO_RUN, NOT_STARTED, NO_LIMITS, NOT_STOPPED = 64, 65, 66, 69
 CGROUP = Path("/sys/fs/cgroup")
 MEMINFO = Path("/proc/meminfo")
 RUNNING = ("active", "activating", "deactivating", "reloading")
-# Runs first, inside the job's limits: drop the way to the user's systemd (as on the workstation, R36), go to the
-# job's folder and take its environment (the words up to `--`), install the locked dependencies out of uv's cache,
-# then become the job. Folder and environment are the job's alone: what systemd runs at the end has neither.
+# Runs first, inside the job's limits: go to the job's folder, take its environment from its file, drop the way to
+# the user's systemd (as on the workstation, R36), install the locked dependencies out of uv's cache, then become
+# the job. Folder and environment are the job's alone: what systemd runs at the end has neither.
 PRELUDE = (
-    'unset XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS; src=$1; cd "$2" || exit 1; shift 2; '
-    'while [ "$1" != -- ]; do export "$1"; shift; done; shift; '
+    'src=$1; cd "$2" || exit 1; . "$3"; shift 3; unset XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS; '
     'if [ -f "$src/uv.lock" ]; then (cd "$src" && uv sync --frozen) >&2 || exit 125; fi; '
     'exec "$@"'
 )
@@ -281,14 +281,19 @@ def _hook(script: str, folder: Path) -> str:
     return f":/bin/sh -c {quoted[0]} sh {quoted[1]}"
 
 
+def write_env(folder: Path, job: Job) -> None:
+    """Leave the job's environment in a file only this user can read: as words of the command, its values would be in the journal and in the list of processes."""
+    env = {**job.env, "PASTORE_RUN_DIR": str(folder / "out"), "CUDA_VISIBLE_DEVICES": ""}
+    lines = "".join(f"export {name}={shlex.quote(value)}\n" for name, value in env.items())
+    with open(
+        os.open(folder / "env", os.O_WRONLY | os.O_CREAT, 0o600), "w", encoding="utf-8"
+    ) as kept:
+        kept.write(lines)
+
+
 def unit_argv(run_id: str, folder: Path, job: Job) -> list[str]:
     """The transient user service of one run: in the slice, under its own CPU and memory limits with no swap, at the lowest CPU priority, ended by systemd past its time limit. Once the job's own process ends, systemd kills what it left running and then writes how it ended into the run's folder. The job's words reach it as they were sent, `$` included."""
     src = folder / "src"
-    env = {
-        **job.env,
-        "PASTORE_RUN_DIR": str(folder / "out"),
-        "CUDA_VISIBLE_DEVICES": "",
-    }
     properties = [
         f"CPUQuota={job.cpus * 100}%",
         f"MemoryMax={job.mem_bytes}",
@@ -308,6 +313,7 @@ def unit_argv(run_id: str, folder: Path, job: Job) -> list[str]:
         "--user",
         "--quiet",
         f"--unit={_unit(run_id)}",
+        f"--description=pastore job {run_id}",
         f"--slice={SLICE}",
         "--expand-environment=no",
         f"--working-directory={folder}",
@@ -320,8 +326,7 @@ def unit_argv(run_id: str, folder: Path, job: Job) -> list[str]:
         "sh",
         str(src),
         str(src / job.cwd),
-        *(f"{name}={value}" for name, value in env.items()),
-        "--",
+        str(folder / "env"),
         *job.argv,
     ]
 
@@ -362,6 +367,7 @@ def start(run_id: str, source: BinaryIO, out: TextIO) -> int:
             _delete(folder)  # what a start that died half way left
             (folder / "out").mkdir(parents=True)
             incoming.rename(folder / "src")
+            write_env(folder, job)
             (folder / "started").touch()
             ran = subprocess.run(
                 unit_argv(run_id, folder, job), capture_output=True, text=True, check=False

@@ -50,10 +50,11 @@ def test_invariant_a_job_on_a_second_host_runs_under_its_limits_in_the_jobs_slic
     (argv,) = there.calls("systemd-run")
     folder = there.runs / RUN
     options, command = argv[1 : argv.index("--")], argv[argv.index("--") + 1 :]
-    assert options[:6] == [
+    assert options[:7] == [
         "--user",
         "--quiet",
         f"--unit={UNIT}",
+        f"--description=pastore job {RUN}",
         "--slice=pastorejobs.slice",
         "--expand-environment=no",
         f"--working-directory={folder}",
@@ -79,10 +80,7 @@ def test_invariant_a_job_on_a_second_host_runs_under_its_limits_in_the_jobs_slic
         "sh",
         str(folder / "src"),
         str(folder / "src"),
-        "GREETING=hello",
-        f"PASTORE_RUN_DIR={folder / 'out'}",
-        "CUDA_VISIBLE_DEVICES=",
-        "--",
+        str(folder / "env"),
         "./job.sh",
         "one",
     ]
@@ -204,6 +202,22 @@ def test_what_a_job_does_to_its_folder_and_environment_does_not_reach_the_record
     files = {"sub/job.sh": "#!/bin/sh\n" + body}
     job = JOB | {"env": env, "cwd": "sub"}
     assert there.call(f"start {RUN}", bundle(files, job)).stdout.decode() == ENDED
+
+
+def test_invariant_a_jobs_environment_is_in_no_command_and_its_file_is_private(
+    tmp_path: Path,
+) -> None:
+    """systemd writes a service's command to the journal and any user can list a process's words, so a value sent with a job is in neither; it arrives whole, whatever it holds, and cannot give back the way to the user's systemd."""
+    there = JobHost(tmp_path)
+    odd = "a 'b' \"c\" $HOME `id` $(id) \\ --\n-x=1\n"
+    env = {"TOKEN": odd, "DASH": "--", "XDG_RUNTIME_DIR": "/x", "DBUS_SESSION_BUS_ADDRESS": "y"}
+    show = f"import os; print(ascii([os.environ.get(n) for n in {list(env)}]))"
+    files = {"job.sh": f"#!{sys.executable}\n{show}\n"}
+    assert there.call(f"start {RUN}", bundle(files, JOB | {"env": env})).stdout.decode() == ENDED
+    assert (there.runs / RUN / "stdout.log").read_text() == ascii([odd, "--", None, None]) + "\n"
+    assert (there.runs / RUN / "env").stat().st_mode & 0o777 == 0o600
+    (argv,) = there.calls("systemd-run")
+    assert not [word for word in argv if "TOKEN" in word or "$(id)" in word]
 
 
 def test_a_stop_notes_why_only_while_the_jobs_own_process_is_there(tmp_path: Path) -> None:
