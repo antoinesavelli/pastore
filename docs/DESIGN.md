@@ -4,7 +4,7 @@ Status: **v5 is built and live since 2026-10-31.** This file is the single desig
 documents and keeps their numbering: refinements R1 to R37, acceptance checks 1 to 17, kill lines 1 to 4 and the D-
 references in `docs/DECISIONS.md` (D-053). R1 to R19 were approved on 2026-10-24 (D-016, D-017), R20 to R33 on
 2026-10-25 (D-033), R34 and R35 came with D-042, and D-050 and D-052 (Phase 6b) amended R23, R25, R29, R31, R32 and R34,
-D-054 amended R6, R15 and R35, D-061 to D-066 amended R23 and R32, D-067 amended R12 and R14, D-068 amended R14, R16, R17, R18 and R34, and D-072 added R36 and amended R6, R14 and R29, and D-073 to D-075 added R37 and amended R6, R12, R27, R35 and R36 (built on a branch, not live). A new refinement needs
+D-054 amended R6, R15 and R35, D-061 to D-066 amended R23 and R32, D-067 amended R12 and R14, D-068 amended R14, R16, R17, R18 and R34, and D-072 added R36 and amended R6, R14 and R29, and D-073 to D-075 added R37 and amended R6, R12, R27, R35 and R36 (merged 2026-12-31; the second host is not set up yet). A new refinement needs
 its own decision row.
 
 v4's §1 is section 1, its R1-R19 are in section 3, its module split is section 7; sections 2-6 keep v5's numbering.
