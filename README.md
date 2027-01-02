@@ -10,7 +10,7 @@ in a local Docker container, and corsu the owner's own projects. **Batch** is th
 model-heavy jobs that other repos declare in a `gpu-tasks.yaml` run 24 hours a day as task+model pairs, but only the
 pairs the owner has listed in `policy.yaml` `jobs:` with evidence, each after a contract test against a fake Ollama (503,
 refused connection, hang). A task may instead declare the CPUs and memory it needs: such a CPU job has no model, runs on
-the workstation under those limits within the host's share for jobs, and is listed by its task alone (R36). Merged 2026-12-31, the second host not yet set up: such a job goes first to the second host when it has a share for jobs, and is stopped there when the workload that host exists for is in trouble (R37). Each run is placed on a host where the model fits, one job per loaded model within that
+the workstation under those limits within the host's share for jobs, and is listed by its task alone (R36). Such a job goes first to the second host when it has a share for jobs (live since 2027-01-02), and is stopped there when the workload that host exists for is in trouble (R37). Each run is placed on a host where the model fits, one job per loaded model within that
 host's caps in `policy.yaml` `hosts:`. When nothing can start, pastore idles and logs one reason from a closed list. A
 single-user tool, written by directing AI coding agents and accepted on its tests and checks.
 

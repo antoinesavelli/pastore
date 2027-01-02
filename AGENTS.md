@@ -8,8 +8,8 @@ dispatcher run) and the executor (a second Ollama host, reached through a local 
 the Ollama front door on `:11434`: it orders every request by source (Reins > webui > Claude coding > corsu tests and
 activity > routine scheduled > batch). **Batch**, run by the dispatcher (`pastore.service`), is the background lane:
 resumable, model-heavy jobs that the owner listed as task+model pairs in `policy.yaml` `jobs:` with evidence (or CPU
-jobs, listed by task alone with the CPUs and memory they declare, R36; merged 2026-12-31, the second host not yet set up: such a job goes first to
-the executor when that host has a share for jobs, R37) and a
+jobs, listed by task alone with the CPUs and memory they declare, R36; such a job goes first to
+the executor when that host has a share for jobs, as it has since 2027-01-02, R37) and a
 contract pass run 24 hours a day, each placed on a host where the model fits, one job per loaded model within the
 host's caps; otherwise it idles with a logged reason. `policy.yaml` holds the owner's real hosts, consumers and pairs, so
 it is private and gitignored; `policy.example.yaml` is the placeholder the repo ships (copy it to `policy.yaml`). Stack:
